@@ -813,3 +813,77 @@ macOS 터미널 IME처럼 조합 중 글자는 확정 전까지 보내지 않는
   답하는 경우만 센다.
 - 한/영 전환·마우스 클릭은 WKWebView 이벤트가 없어 그 순간 확정하지 못한다.
 - SSH 경로는 실측하지 못했다.
+
+## 후속 수정 11차 — Thomas 2차 재검토 반영 (2026-12-12)
+
+### 1. 질의 응답: 항상 전달 (주인 결정)
+- 주인 결정: 터미널 질의 응답(CPR, DA, DSR, DECRQM, 창 보고, OSC 색,
+  DECRQSS)은 iTerm, Terminal.app 같은 일반 터미널처럼 항상 PTY로 그대로
+  보낸다.
+- 9·10차에서 넣은 질의-응답 짝짓기(`crates/zmux-pty/src/query.rs`), 전경
+  프로세스 그룹 판정(`tcgetpgrp`), `write_reply`, `shell_in_foreground`,
+  `Request::SendReply`, Tauri `send_reply` 명령을 지웠다. 응답은 일반 입력과
+  같은 `send_surface` 경로로 간다(더 단순한 쪽).
+- 시험을 새 정책에 맞게 바꿨다. `shell_builtin_read_gets_reply`,
+  `reply_reaches_foreground_program`은 응답 바이트가 그대로 셸 `read`와
+  raw 모드 프로그램에 닿는지 확인한다. 응답을 버리는 시험(늦은 응답, 작업
+  전환, 서버 `unsolicited_send_reply_is_dropped`)은 지웠다.
+- **알려진 한계**: 질의한 프로그램이 응답을 받기 전에 끝나면 응답이 셸
+  라인 편집기에 입력으로 들어간다. 예: `sh -c 'printf "\033[6n\033[c"'`
+  뒤 프롬프트에 `1R;2c`가 남고, Enter를 누르면 `command not found: 1R`이
+  나온다(실제 WKWebView에서 확인). 일반 터미널도 같은 경합이 있지만 zmux는
+  출력을 100ms 간격으로 폴링해 창이 더 넓다. 근본 개선(폴링 지연 줄이기)은
+  `docs/PLAN.md` 1.2의 후속 작업이다.
+
+### 2. surface 전환 경합 (지적 2)
+- 응답의 대상: `term.write`는 비동기라서 출력이 해석되기 전에 pane의
+  surface가 바뀔 수 있다. 새 `apps/desktop/src/replyRouting.ts`가 쓰기마다
+  출처 surface를 차례대로 줄 세우고, xterm 쓰기 콜백(그 쓰기의 해석이 끝난
+  직후)에서 뺀다. 질의 처리기는 해석 중인 쓰기(줄 맨 앞)의 surface를
+  응답 대상으로 잡는다. 그래서 응답은 지금 보이는 surface가 아니라 질의가
+  들어 있던 출력을 쓴 surface로 간다. 캡처 폴링은 `term.write` 대신
+  `routing.write(sid, output)`를 쓴다.
+- 조합 중 한글의 대상: `HangulComposer`가 보류 글자의 대상을 조합이 시작된
+  순간에 정하고 확정 때까지 바꾸지 않는다. 이미 보낸 글자를 고치는
+  Backspace도 그 글자를 보낸 대상으로 간다. `attachHangulIme`는
+  `{ commit, detach }`를 반환한다. App은 surface가 바뀌면 `commit()`을 불러
+  보류 글자를 원래 surface로 먼저 확정한다. 확정 키나 확정 신호 타이머가
+  먼저 와도 대상은 같다.
+- 사용자 키 입력은 지금 보이는 surface로 간다(변경 없음).
+- 시험:
+  - `apps/desktop/tests/replyRouting.test.ts`(새, 실제 xterm.js 5.5를 DOM
+    없이 사용): 해석 전 전환, 두 surface 출력 연속, 사용자 입력 구분, 질의
+    없는 출력. 응답 대상을 "지금 보이는 surface"로 바꾸면 첫 시험이
+    실패한다.
+  - `hangulIme.test.ts`에 4개 추가: 조합 중 전환, 보낸 글자 고침의 대상,
+    전환 때 `commit()`, `commit()` 전 확정 키와 확정 신호 타이머.
+
+### 3. 오류 표시와 잠금 파일 (지적 3)
+- 입력 오류 표시는 다음 사용자 입력(`input`)이 성공하거나 표시의 닫기
+  버튼(×)을 누를 때만 지운다. 질의 응답 전송의 성공으로는 지우지 않는다.
+- `apps/desktop/src-tauri/Cargo.lock`이 `zmux-pty`의 옛 의존성(serde,
+  tokio)을 담고 있어 `cargo check --locked`가 실패했다. 추적된 Cargo.toml
+  기준으로 `cargo check`를 돌려 갱신했다(2줄 삭제). 주인 체크아웃의
+  커밋하지 않은 Cargo.toml·Cargo.lock 내용은 섞지 않았다.
+
+### 검증 요약
+- `cargo test --workspace --locked` 35개 통과, `cargo fmt --all --check`,
+  `cargo clippy --workspace -- -D warnings`, src-tauri
+  `cargo clippy -- -D warnings` 통과.
+- `node --test apps/desktop/tests/hangulIme.test.ts` 23개,
+  `node --test apps/desktop/tests/replyRouting.test.ts` 4개 통과.
+- `pnpm build` 통과.
+- `git archive HEAD`로 푼 깨끗한 디렉터리의 src-tauri에서
+  `cargo check --locked` 통과.
+- 실제 WKWebView(zsh): 셸 내장 read가 CPR 응답을 받았다(`got[3;1`). 늦은
+  응답은 위 알려진 한계대로 프롬프트에 남았다.
+
+### 남은 위험
+- 늦은 응답이 셸 입력으로 들어가는 한계(1절).
+- pane 하나의 surface 전환 UI가 없어 surface 전환 경합은 실제 앱에서
+  재현하지 못했다. 실제 xterm.js와 DOM 재생 시험으로만 확인했다.
+- `renderedRef`(이미 그린 바이트 수)는 pane마다 하나라서 surface가 바뀌어도
+  초기화하지 않는다(이번 변경 전부터 있던 문제). 새 surface의 첫 캡처가
+  어긋날 수 있다.
+- 이번 실행에서는 자동화 도구로 입력 소스를 한글로 바꾸지 못해 한글 IME를
+  다시 실측하지 못했다. IME 이벤트 처리는 대상 묶기 외에 바뀌지 않았다.

@@ -142,6 +142,14 @@
       pane에 보인다. IME 빈 대체 보류 버그를 고치고 확정 경로를 전부
       확인했다. 데스크톱 아이콘을 커밋했다. 자세한 내용은 `docs/REVIEW.md`
       후속 수정 10차 참고.
+- [x] **Thomas 2차 재검토 반영 11차 (2026-12-12)**: 주인 결정으로 질의
+      응답은 일반 터미널처럼 항상 PTY로 그대로 보낸다. 9·10차의 질의-응답
+      짝짓기(`zmux-pty::query`)와 전경 프로세스 그룹 판정, `send_reply`
+      경로를 지웠다. 응답은 질의가 들어 있던 출력을 쓴 surface로 보낸다
+      (`replyRouting.ts`). 조합 중 한글은 조합이 시작된 surface로 보내고,
+      surface가 바뀌면 먼저 확정한다. 입력 오류 표시는 다음 사용자 입력
+      성공이나 닫기 버튼까지 남는다. src-tauri `Cargo.lock`을 추적된
+      Cargo.toml에 맞췄다. 자세한 내용은 `docs/REVIEW.md` 후속 수정 11차 참고.
 - [x] **Rust 설치**: rustup stable, `cargo 1.100.1`, `rustc 1.100.1`.
       PATH에 `~/.cargo/bin` 추가가 필요하다 (`--no-modify-path`로 설치됨).
 
@@ -152,6 +160,12 @@
       남은 것: 라이브 Tauri 창 검증 (`pnpm tauri dev`) — 이 VM이 아닌
       GTK/webkit2gtk dev 패키지가 있는 환경에서.
 - [x] **Step 5 — 오케스트레이션 마무리**: 완료 (위 1.1 참고).
+- [ ] **후속 — 출력 전달 지연 줄이기**: 프런트는 `capture_raw`를 100ms
+      간격으로 폴링한다. 질의한 프로그램이 응답을 받기 전에 끝나면 늦은
+      응답이 셸 프롬프트에 `1R;2c` 같은 글자로 남는다(11차 알려진 한계).
+      폴링 대신 서버가 출력 이벤트를 밀어 주게(Tauri 이벤트) 바꿔 질의에서
+      응답까지의 지연을 줄인다. 지연이 줄어도 한계는 일반 터미널과 같은
+      수준으로 남는다.
 - **MVP 이후 (범위 밖)**: `swap-pane`, workspace 관리 명령
   (switch/rename/close)의 서버 노출, PTY 출력 버퍼 상한,
   `zmux up` 부분 실패 시 완전 롤백 — `docs/REVIEW.md` 5절 참고.

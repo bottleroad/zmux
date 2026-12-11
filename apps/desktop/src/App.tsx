@@ -73,32 +73,40 @@ function PaneView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pane.id])
 
+  // 증분 캡처 폴링: 서버에 이미 그린 바이트 수를 보내고,
+  // 그 뒤에 생긴 출력만 받아서 그린다. 매번 전체 버퍼를 받으면
+  // 세션이 길어질수록 폴링이 느려진다. 100ms 간격으로 돌려
+  // 입력 에코가 눈에 띄게 늦지 않게 한다. UTF-8 바이트 수는
+  // TextEncoder로 잰다 (JS 문자열 길이는 UTF-16 단위라 다르다).
+  const encoder = new TextEncoder()
   useEffect(() => {
     if (!surface) return
     const sid = surface.id
     const tick = async () => {
       try {
-        const res = await call('capture_raw', { surface: sid })
+        const res = await call('capture_raw', {
+          surface: sid,
+          known_bytes: encoder.encode(renderedRef.current).length,
+        })
         if (!res.ok) return
-        const output = (res.data as { output?: string } | undefined)?.output ?? ''
+        const data = res.data as { output?: string; reset?: boolean } | undefined
+        const output = data?.output ?? ''
         const term = termRef.current
         if (!term) return
-        const prev = renderedRef.current
-        if (output.startsWith(prev)) {
-          const next = output.slice(prev.length)
-          if (next) term.write(next)
-          renderedRef.current = output
-        } else {
+        if (data?.reset) {
           term.clear()
           term.write(output)
           renderedRef.current = output
+        } else if (output) {
+          term.write(output)
+          renderedRef.current += output
         }
       } catch {
         // Backend down: keep the last frame.
       }
     }
     void tick()
-    const id = setInterval(() => void tick(), 600)
+    const id = setInterval(() => void tick(), 100)
     return () => clearInterval(id)
   }, [surface?.id])
 

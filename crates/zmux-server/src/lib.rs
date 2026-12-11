@@ -485,16 +485,26 @@ impl ServerState {
                     None => err(format!("no pty session for surface: {surface}")),
                 }
             }
-            Request::CaptureRaw { surface } => {
+            Request::CaptureRaw {
+                surface,
+                known_bytes,
+            } => {
                 self.refresh_dead_surfaces();
                 if self.state.find_surface(&surface).is_none() {
                     return err(format!("surface not found: {surface}"));
                 }
                 match self.sessions.get(&surface) {
-                    Some(session) => ok(json!({
-                        "surface": surface,
-                        "output": session.capture_raw(),
-                    })),
+                    Some(session) => {
+                        // 증분 캡처: 프런트가 이미 그린 부분은 안 보낸다.
+                        // 매번 전체 버퍼를 복사+JSON으로 보내면 세션이
+                        // 길어질수록 폴링이 느려진다 (느림의 주범).
+                        let (output, reset) = session.capture_raw_since(known_bytes as usize);
+                        ok(json!({
+                            "surface": surface,
+                            "output": output,
+                            "reset": reset,
+                        }))
+                    }
                     None => err(format!("no pty session for surface: {surface}")),
                 }
             }
@@ -952,6 +962,7 @@ mod tests {
         while start.elapsed() < Duration::from_secs(10) {
             let res = server.handle_request(Request::CaptureRaw {
                 surface: "surface:1".to_string(),
+                known_bytes: 0,
             });
             if let Some(data) = res.data {
                 if data
@@ -971,9 +982,119 @@ mod tests {
         // 없는 surface는 에러다.
         let res = server.handle_request(Request::CaptureRaw {
             surface: "surface:99".to_string(),
+            known_bytes: 0,
         });
         assert!(!res.ok);
         assert_eq!(res.error.as_deref(), Some("surface not found: surface:99"));
+    }
+
+    #[test]
+    fn capture_raw_incremental() {
+        // known_bytes 이후의 출력만 온다. 프런트가 매번 전체
+        // 버퍼를 받지 않게 한다.
+        let mut server = ServerState::new();
+        server
+            .handle_request(Request::SendSurface {
+                surface: "surface:1".to_string(),
+                text: "echo first-line\n".to_string(),
+            })
+            .data
+            .unwrap();
+        let start = Instant::now();
+        let mut first_len = 0;
+        loop {
+            let res = server.handle_request(Request::CaptureRaw {
+                surface: "surface:1".to_string(),
+                known_bytes: 0,
+            });
+            let output = res
+                .data
+                .as_ref()
+                .and_then(|d| d.get("output"))
+                .and_then(|o| o.as_str())
+                .unwrap_or("")
+                .to_string();
+            if output.contains("first-line") {
+                first_len = output.len();
+                break;
+            }
+            if start.elapsed() > Duration::from_secs(10) {
+                panic!("first-line did not arrive");
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        // 같은 오프셋으로 다시 물으면 새 출력이 없어서 빈 문자열이다.
+        let res = server.handle_request(Request::CaptureRaw {
+            surface: "surface:1".to_string(),
+            known_bytes: first_len as u64,
+        });
+        assert!(res.ok);
+        assert_eq!(
+            res.data
+                .as_ref()
+                .and_then(|d| d.get("output"))
+                .and_then(|o| o.as_str()),
+            Some("")
+        );
+        assert_eq!(
+            res.data
+                .as_ref()
+                .and_then(|d| d.get("reset"))
+                .and_then(|r| r.as_bool()),
+            Some(false)
+        );
+        // 더 출력하면 그 부분만 온다.
+        server
+            .handle_request(Request::SendSurface {
+                surface: "surface:1".to_string(),
+                text: "echo second-line\n".to_string(),
+            })
+            .data
+            .unwrap();
+        let start = Instant::now();
+        let mut got_second = false;
+        while start.elapsed() < Duration::from_secs(10) {
+            let res = server.handle_request(Request::CaptureRaw {
+                surface: "surface:1".to_string(),
+                known_bytes: first_len as u64,
+            });
+            let output = res
+                .data
+                .as_ref()
+                .and_then(|d| d.get("output"))
+                .and_then(|o| o.as_str())
+                .unwrap_or("")
+                .to_string();
+            if output.contains("second-line") {
+                assert!(!output.contains("first-line"), "old output was resent");
+                got_second = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(got_second, "second-line did not arrive incrementally");
+        // 버퍼보다 큰 오프셋이면 전체 버퍼와 reset=true가 온다.
+        let res = server.handle_request(Request::CaptureRaw {
+            surface: "surface:1".to_string(),
+            known_bytes: 1_000_000,
+        });
+        assert!(res.ok);
+        assert_eq!(
+            res.data
+                .as_ref()
+                .and_then(|d| d.get("reset"))
+                .and_then(|r| r.as_bool()),
+            Some(true)
+        );
+        assert!(
+            res.data
+                .as_ref()
+                .and_then(|d| d.get("output"))
+                .and_then(|o| o.as_str())
+                .map(|o| o.contains("first-line") && o.contains("second-line"))
+                .unwrap_or(false),
+            "reset did not return the full buffer"
+        );
     }
 
     #[test]

@@ -25,6 +25,11 @@ pub trait PtySession: Send {
     /// 이스케이프로 그리므로, strip한 텍스트로는 렌더링이 안 된다.
     /// xterm.js가 이스케이프를 직접 해석하게 이 값을 쓴다.
     fn capture_raw(&self) -> String;
+    /// `offset` 바이트 이후의 raw 출력만 반환한다. 폴링이 전체
+    /// 버퍼를 매번 복사하지 않게 한다. `offset`이 버퍼보다 크면
+    /// 전체 버퍼와 `reset=true`를 반환한다 (프런트가 처음부터
+    /// 다시 그려야 한다는 뜻).
+    fn capture_raw_since(&self, offset: usize) -> (String, bool);
     /// 프로세스가 살아있는지 여부.
     fn is_alive(&self) -> bool;
 }
@@ -127,6 +132,42 @@ fn utf8_len(first: u8) -> usize {
     }
 }
 
+/// UTF-8 로케일이 이미 있으면 `None`, 없으면 넣어줄 로케일을
+/// 반환한다. 순수 함수라 테스트가 결정적이다.
+fn utf8_locale_for(
+    lc_all: Option<&str>,
+    lc_ctype: Option<&str>,
+    lang: Option<&str>,
+) -> Option<&'static str> {
+    let has_utf8 = [lc_all, lc_ctype, lang].into_iter().flatten().any(|v| {
+        let lower = v.to_ascii_lowercase();
+        lower.contains("utf-8") || lower.contains("utf8")
+    });
+    if has_utf8 {
+        None
+    } else if cfg!(target_os = "macos") {
+        // macOS에는 `C.UTF-8`이 없어서 `en_US.UTF-8`을 쓴다.
+        Some("en_US.UTF-8")
+    } else {
+        Some("C.UTF-8")
+    }
+}
+
+/// 자식 셸이 UTF-8 로케일로 뜨게 한다. `LANG`/`LC_*`에 UTF-8이
+/// 없으면(예: `LANG`이 비어 있고 `LC_CTYPE=POSIX`) 셸이 C 로케일로
+/// 떠서 한글 같은 멀티바이트 입력을 제대로 못 다룬다 — 셸의
+/// 라인 편집기가 바이트 단위로 동작해서 한글이 깨지거나
+/// 입력이 안 된다. 이미 UTF-8 로케일이 있으면 그대로 쓴다.
+fn ensure_utf8_locale(cmd: &mut CommandBuilder) {
+    if let Some(locale) = utf8_locale_for(
+        std::env::var("LC_ALL").ok().as_deref(),
+        std::env::var("LC_CTYPE").ok().as_deref(),
+        std::env::var("LANG").ok().as_deref(),
+    ) {
+        cmd.env("LANG", locale);
+    }
+}
+
 fn default_shell() -> String {
     if let Ok(shell) = std::env::var("SHELL") {
         if !shell.is_empty() && std::path::Path::new(&shell).exists() {
@@ -192,6 +233,7 @@ impl PortablePtySession {
         cmd.arg("-l");
         cmd.arg("-i");
         cmd.env("TERM", "xterm-256color");
+        ensure_utf8_locale(&mut cmd);
         for (k, v) in env {
             cmd.env(k, v);
         }
@@ -215,16 +257,61 @@ impl PortablePtySession {
         let alive_clone = Arc::clone(&alive);
         std::thread::spawn(move || {
             let mut chunk = [0u8; 4096];
+            // 덜 읽힌 UTF-8 시퀀스(다음 read까지 들고 있는다).
+            let mut pending: Vec<u8> = Vec::new();
             loop {
                 match reader.read(&mut chunk) {
                     Ok(0) => break, // EOF: 셸 종료
                     Ok(n) => {
-                        let text = String::from_utf8_lossy(&chunk[..n]).into_owned();
-                        if let Ok(mut buf) = buffer_clone.lock() {
-                            buf.push_str(&text);
+                        pending.extend_from_slice(&chunk[..n]);
+                        // 청크마다 from_utf8_lossy를 쓰면 안 된다:
+                        // '한' 같은 3바이트 문자가 4096바이트 경계에서
+                        // 잘리면 앞뒤가 각각 �로 깨진다. 유효한 접두사만
+                        // 디코딩하고, 덜 된 꼬리는 다음 read까지 둔다.
+                        let mut consumed = 0;
+                        while consumed < pending.len() {
+                            match std::str::from_utf8(&pending[consumed..]) {
+                                Ok(s) => {
+                                    if let Ok(mut buf) = buffer_clone.lock() {
+                                        buf.push_str(s);
+                                    }
+                                    consumed = pending.len();
+                                }
+                                Err(e) => {
+                                    let valid = e.valid_up_to();
+                                    if valid > 0 {
+                                        if let Ok(s) = std::str::from_utf8(
+                                            &pending[consumed..consumed + valid],
+                                        ) {
+                                            if let Ok(mut buf) = buffer_clone.lock() {
+                                                buf.push_str(s);
+                                            }
+                                        }
+                                        consumed += valid;
+                                    }
+                                    match e.error_len() {
+                                        Some(len) => {
+                                            if let Ok(mut buf) = buffer_clone.lock() {
+                                                buf.push('\u{FFFD}');
+                                            }
+                                            consumed += len;
+                                        }
+                                        // 끝이 덜 된 시퀀스: 다음 read를 기다린다.
+                                        None => break,
+                                    }
+                                }
+                            }
                         }
+                        pending.drain(..consumed);
                     }
                     Err(_) => break,
+                }
+            }
+            // 셸이 끝날 때 덜 된 꼬리가 남았으면 lossy로 털어낸다.
+            if !pending.is_empty() {
+                let tail = String::from_utf8_lossy(&pending).into_owned();
+                if let Ok(mut buf) = buffer_clone.lock() {
+                    buf.push_str(&tail);
                 }
             }
             alive_clone.store(false, Ordering::SeqCst);
@@ -273,6 +360,15 @@ impl PtySession for PortablePtySession {
 
     fn capture_raw(&self) -> String {
         self.buffer.lock().map(|b| b.clone()).unwrap_or_default()
+    }
+
+    fn capture_raw_since(&self, offset: usize) -> (String, bool) {
+        let buf = self.buffer.lock().map(|b| b.clone()).unwrap_or_default();
+        if offset > buf.len() {
+            (buf, true)
+        } else {
+            (buf[offset..].to_string(), false)
+        }
     }
 
     fn is_alive(&self) -> bool {
@@ -407,6 +503,86 @@ mod tests {
             ok,
             "login shell did not source profile: {:?}",
             session.capture_scrollback()
+        );
+    }
+
+    #[test]
+    fn utf8_locale_for_decides_fallback() {
+        // 로케일이 없으면 폴백을 주고, UTF-8이 이미 있으면 안 건든다.
+        assert_eq!(utf8_locale_for(None, None, None), Some("C.UTF-8"));
+        assert_eq!(
+            utf8_locale_for(Some("C"), Some("C"), Some("C")),
+            Some("C.UTF-8")
+        );
+        assert_eq!(utf8_locale_for(None, None, Some("ko_KR.UTF-8")), None);
+        assert_eq!(utf8_locale_for(Some("en_US.UTF-8"), None, None), None);
+        assert_eq!(utf8_locale_for(None, Some("C.UTF-8"), None), None);
+        // LC_ALL이 UTF-8이면 LANG이 C여도 안 건든다.
+        assert_eq!(utf8_locale_for(Some("ko_KR.UTF-8"), None, Some("C")), None);
+    }
+
+    #[test]
+    fn spawn_falls_back_to_utf8_locale() {
+        // C 로케일에서는 한글 같은 멀티바이트 입력을 못 다룬다.
+        // LANG/LC_*에 UTF-8이 없으면 셸이 UTF-8 로케일로 떠야 한다.
+        // (상속 케이스는 순수 함수 테스트에서 확인한다 — 로그인
+        // 셸의 프로파일이 LANG을 덮어쓸 수 있어 값 단언이 안 된다.
+        // 이 VM도 /etc/profile.d/01-locale-fix.sh가 C.UTF-8로
+        // 고정한다.)
+        let keys = ["LC_ALL", "LC_CTYPE", "LANG"];
+        let saved: Vec<(String, Option<String>)> = keys
+            .iter()
+            .map(|k| (k.to_string(), std::env::var(k).ok()))
+            .collect();
+        for k in keys {
+            std::env::set_var(k, "C");
+        }
+        let mut session = PortablePtySession::spawn_default().expect("spawn shell");
+        session.write("echo \"lang=$LANG\"\n").expect("write");
+        // "lang="으로 기다리면 안 된다 — 입력 에코에도 "lang="이
+        // 들어 있어서 셸이 실행하기도 전에 true가 된다.
+        let fallback_ok = wait_for(&session, "UTF-8", Duration::from_secs(10))
+            && session.capture_scrollback().contains("lang=");
+        for (k, v) in &saved {
+            match v {
+                Some(v) => std::env::set_var(k, v),
+                None => std::env::remove_var(k),
+            }
+        }
+        assert!(fallback_ok, "shell did not fall back to a UTF-8 locale");
+    }
+
+    #[test]
+    fn korean_output_survives_chunk_boundaries() {
+        // '한' 3000자(9000바이트)를 한 번에 출력하면 4096바이트
+        // read 경계가 멀티바이트 문자 중간에 걸린다. 예전처럼
+        // 청크마다 from_utf8_lossy를 쓰면 경계에서 �가 생긴다.
+        let mut session = PortablePtySession::spawn_default().expect("spawn shell");
+        session
+            .write("printf '한%.0s' {1..3000}; printf '\\n'\n")
+            .expect("write printf");
+        let start = Instant::now();
+        let mut done = false;
+        while start.elapsed() < Duration::from_secs(10) {
+            let raw = session.capture_raw();
+            if raw.matches('한').count() >= 3000 {
+                done = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(done, "korean output did not arrive");
+        // 꼬리가 다 도착할 때까지 잠깐 기다린다.
+        std::thread::sleep(Duration::from_millis(500));
+        let raw = session.capture_raw();
+        // 명령어 에코에 '한'이 1개, 출력에 3000개다.
+        assert!(
+            raw.matches('한').count() >= 3000,
+            "some korean chars were lost or mangled"
+        );
+        assert!(
+            !raw.contains('\u{FFFD}'),
+            "chunk boundary corrupted UTF-8 into replacement chars"
         );
     }
 

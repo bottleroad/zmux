@@ -79,6 +79,14 @@
       트리 node 테스트 6건 + 서버 E2E(`exit`→pane 닫힘,
       `close-pane` 동작) 확인. 자세한 내용은 `docs/REVIEW.md`
       후속 수정 2차 참고.
+- [x] **로컬 실행 피드백 수정 3차 (2026-12-11 밤)**:
+      한글 입력(셸 UTF-8 로케일 폴백 + 출력 버퍼 UTF-8
+      스트리밍 디코딩 — 청크 경계 � 깨짐 수정), 속도 개선
+      (증분 `CaptureRaw` + 100ms 폴링 — 600ms 전체 버퍼
+      폴링이 느림의 주범, dev 모드 탓은 작음).
+      `cargo test --workspace --offline` 31개 통과 + C 로케일
+      서버 E2E(한글 왕복, � 0개) 확인. 자세한 내용은
+      `docs/REVIEW.md` 후속 수정 3차 참고.
 - [x] **Rust 설치**: rustup stable, `cargo 1.100.1`, `rustc 1.100.1`.
       PATH에 `~/.cargo/bin` 추가가 필요하다 (`--no-modify-path`로 설치됨).
 

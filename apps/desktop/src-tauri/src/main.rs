@@ -123,8 +123,14 @@ fn capture_pane(state: State<AppState>, surface: String, scrollback: bool) -> Re
 
 /// 데스크톱 터미널 렌더링용: ANSI를 그대로 반환한다.
 #[tauri::command]
-fn capture_raw(state: State<AppState>, surface: String) -> Response {
-    call(&state, Request::CaptureRaw { surface })
+fn capture_raw(state: State<AppState>, surface: String, known_bytes: u64) -> Response {
+    call(
+        &state,
+        Request::CaptureRaw {
+            surface,
+            known_bytes,
+        },
+    )
 }
 
 #[tauri::command]

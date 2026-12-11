@@ -246,3 +246,45 @@ Tauri `close_pane` command를 추가했다. 검증: 서버 E2E로
 - `cd apps/desktop && npm run build` 통과.
 - 라이브 Tauri 창 검증은 여전히 이 VM에서 못 한다. 사용자가
   로컬에서 확인할 것.
+
+## 후속 수정 3차 (2026-12-11 밤, 한글 입력 + 속도)
+
+### 1. 한글 입력이 안 됨 — 원인 두 가지
+- **셸 로케일:** 앱이 띄우는 셸이 UTF-8 로케일이 아니면(C 로케일,
+  `LANG` 비어 있음 + `LC_CTYPE=POSIX`) 셸의 라인 편집기가
+  바이트 단위로 동작해서 한글 입력이 깨지거나 안 된다. 이제
+  `LANG`/`LC_*`에 UTF-8이 없으면 셸에 UTF-8 로케일을 넣어준다
+  (Linux `C.UTF-8`, macOS `en_US.UTF-8`). 이미 UTF-8이면
+  그대로 쓴다.
+- **출력 버퍼의 UTF-8 깨짐:** 리더 스레드가 4096바이트 청크마다
+  `from_utf8_lossy`를 써서, '한' 같은 3바이트 문자가 청크
+  경계에서 잘리면 앞뒤가 각각 �로 깨졌다. 재현: '한' 3000자
+  출력 시 �가 15개 생김. 이제 덜 된 시퀀스는 다음 read까지
+  들고 있는 스트리밍 디코딩으로 바꿨다. 같은 재현에서 � 0개.
+- 검증: C 로케일 환경에서 서버 E2E로 `echo 한글테스트` 왕복
+  확인 + '한' 3000자 출력에서 � 0개 확인. 테스트:
+  `utf8_locale_for_decides_fallback`(순수 함수),
+  `spawn_falls_back_to_utf8_locale`,
+  `korean_output_survives_chunk_boundaries`.
+- 참고: 상속 케이스는 순수 함수로만 테스트한다. 로그인 셸의
+  프로파일이 `LANG`을 덮어쓸 수 있어 값 단언이 안 된다
+  (이 VM도 `/etc/profile.d/01-locale-fix.sh`가 `C.UTF-8`로
+  고정한다). xterm.js IME 자체는 별도 설정이 필요 없다
+  (기본 동작으로 composition을 처리한다).
+
+### 2. 느린 느낌 — dev 모드 탓이 크지 않다
+주범은 폴링 구조였다. 600ms마다 전체 출력 버퍼를 통째로
+복사+JSON으로 보내고 프런트가 접두사 비교를 했다. 세션이
+길어질수록 폴링 한 번이 무거워지고, 입력 에코도 최대 600ms
+늦게 보였다. 수정: `CaptureRaw`에 `known_bytes`(UTF-8 바이트)를
+받아 그 뒤의 출력만 보내는 증분 캡처로 바꾸고, 폴링 간격을
+100ms로 줄였다. 프런트는 `TextEncoder`로 그린 바이트 수를 잰다
+(JS 문자열 길이는 UTF-16 단위라 다르기 때문). dev 모드(디버그
+Rust + Vite 개발 서버)도 릴리스보다 느리긴 하지만, 체감의
+대부분은 폴링 때문이었다. 릴리스 빌드(`pnpm tauri build`)로
+비교해볼 수 있다.
+- 검증: `capture_raw_incremental` 테스트(증분 반환, 빈 폴링,
+  reset 시 전체 버퍼). `cargo test --workspace --offline`
+  **31개 전부 통과** (CLI 3 + core 4 + pty 9 + server 15).
+- 라이브 Tauri 창 검증은 여전히 이 VM에서 못 한다. 사용자가
+  로컬에서 확인할 것.

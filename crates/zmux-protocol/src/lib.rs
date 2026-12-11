@@ -31,6 +31,9 @@ pub enum Request {
     /// 읽기 편한 strip 결과를 쓰므로 그대로 둔다.
     CaptureRaw {
         surface: String,
+        /// 프런트가 이미 그린 바이트 수 (UTF-8 바이트 기준).
+        /// 0이면 전체 버퍼를 반환한다.
+        known_bytes: u64,
     },
     SendMessage {
         to: String,

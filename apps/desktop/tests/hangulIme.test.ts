@@ -2,7 +2,7 @@
 // 실행: node --test apps/desktop/tests/hangulIme.test.ts (Node 22.18 이상, 타입 제거 기본 지원)
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { HangulComposer, attachHangulIme, isComposableHangul } from '../src/hangulIme.ts'
+import { HangulComposer, attachHangulIme, isComposableHangul, type HangulImeHandle } from '../src/hangulIme.ts'
 
 type Step =
   | ['insert', string]
@@ -123,6 +123,11 @@ test('보류 글자가 없을 때 온 대체(자동 고침 등)는 보류하지 
 
 type Fake = {
   log: string[]
+  /** IME가 보낸 글자와 그 대상 surface. */
+  routed: Array<[string, string]>
+  /** 지금 입력이 가는 surface. 시험이 바꾼다 (surface 전환). */
+  surface: string
+  ime: HangulImeHandle
   textarea: EventTarget & { value: string; selectionStart: number; selectionEnd: number }
   fire: (type: string, init: Record<string, unknown>) => void
   detach: () => void
@@ -141,6 +146,7 @@ function setup(): Fake {
     }),
   }
   const log: string[] = []
+  const routed: Array<[string, string]> = []
   const container = new EventTarget()
   const textarea = Object.assign(new EventTarget(), { value: '', selectionStart: 0, selectionEnd: 0 })
   const dataListeners: Array<(d: string) => void> = []
@@ -156,7 +162,15 @@ function setup(): Fake {
     },
     onCursorMove: () => ({ dispose() {} }),
   }
-  const detach = attachHangulIme(term, container as unknown as HTMLElement, (t) => log.push(t))
+  const handle = attachHangulIme(
+    term,
+    container as unknown as HTMLElement,
+    (t, target: string) => {
+      log.push(t)
+      routed.push([t, target])
+    },
+    () => f.surface,
+  )
   // xterm 흉내: IME가 처리하지 않은 keydown(229 아님)을 PTY로 보낸다.
   const KEYS: Record<string, string> = {
     Enter: '\r',
@@ -185,7 +199,18 @@ function setup(): Fake {
   const xtermData = (d: string) => {
     for (const l of dataListeners) l(d)
   }
-  return { log, textarea: textarea as Fake['textarea'], fire, detach, container, xtermData }
+  const f: Fake = {
+    log,
+    routed,
+    surface: 'A',
+    ime: handle,
+    textarea: textarea as Fake['textarea'],
+    fire,
+    detach: handle.detach,
+    container,
+    xtermData,
+  }
+  return f
 }
 
 /** IME 입력 이벤트 하나를 재생한다. textarea 끝 `replaceLen` 글자를 `data`로 바꾼다. */
@@ -296,5 +321,83 @@ test('xterm이 keypress에서 보낸 키는 keypress 기본 동작을 막아 inp
   }
   assert.equal(press('a'), true)
   assert.equal(press('b'), false)
+  f.detach()
+})
+
+// ---- surface 전환 경합 ----
+// 조합 중에 pane의 surface가 바뀌어도 보류 글자는 조합이 시작된 surface로 간다.
+
+test('보류 글자의 대상은 조합이 시작된 순간에 정해지고 확정 때까지 바뀌지 않는다', () => {
+  const sent: Array<[string, string]> = []
+  let current = 'A'
+  const c = new HangulComposer<string>((t, target) => sent.push([t, target]), () => {}, () => current)
+  c.insert('ㅎ')
+  c.replace('ㅎ', '하')
+  current = 'B' // 조합 중에 surface 전환
+  c.replace('하', '한')
+  c.commit()
+  c.insert('a') // 전환 뒤의 새 입력은 B로 간다.
+  c.insert('ㄱ')
+  c.commit()
+  assert.deepEqual(sent, [
+    ['한', 'A'],
+    ['a', 'B'],
+    ['ㄱ', 'B'],
+  ])
+})
+
+test('이미 보낸 글자를 고치는 Backspace는 그 글자를 보낸 surface로 간다', () => {
+  const sent: Array<[string, string]> = []
+  let current = 'A'
+  const c = new HangulComposer<string>((t, target) => sent.push([t, target]), () => {}, () => current)
+  c.insert('가')
+  c.commit()
+  c.insert('나')
+  current = 'B'
+  c.replace('가나', '간')
+  c.commit()
+  assert.deepEqual(sent, [
+    ['가', 'A'],
+    ['\x7f', 'A'],
+    ['간', 'A'],
+  ])
+})
+
+test('전환 경합 DOM: surface 전환 때 commit()이 보류 음절을 원래 surface로 먼저 보낸다', () => {
+  const f = setup()
+  composeHan(f)
+  f.surface = 'B' // App: surfaceIdRef가 바뀐 뒤
+  f.ime.commit() // App: surface 전환 effect
+  f.ime.commit() // 두 번 불러도 한 번만 간다.
+  assert.deepEqual(f.routed, [['한', 'A']])
+  ime(f, 'insertText', 'ㄱ')
+  key(f, 'Enter', 13)
+  assert.deepEqual(f.routed, [
+    ['한', 'A'],
+    ['ㄱ', 'B'],
+  ])
+  f.detach()
+})
+
+test('전환 경합 DOM: commit 전에 확정 키가 와도 보류 음절은 원래 surface로 간다', async () => {
+  const f = setup()
+  composeHan(f)
+  f.surface = 'B'
+  key(f, 'Enter', 13)
+  assert.deepEqual(f.routed, [['한', 'A']])
+  ime(f, 'insertText', 'ㅎ')
+  ime(f, 'insertReplacementText', '하', 1)
+  f.surface = 'A'
+  // 확정 신호 타이머로 확정돼도 조합이 시작된 B로 간다.
+  const ta = f.textarea
+  ta.selectionStart = ta.value.length - 1
+  ta.selectionEnd = ta.value.length
+  f.fire('beforeinput', { inputType: 'insertReplacementText', data: '하', isComposing: false })
+  f.fire('input', { inputType: 'insertReplacementText', data: '하', isComposing: false })
+  await new Promise((r) => setTimeout(r, 80))
+  assert.deepEqual(f.routed, [
+    ['한', 'A'],
+    ['하', 'B'],
+  ])
   f.detach()
 })

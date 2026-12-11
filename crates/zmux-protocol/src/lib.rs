@@ -22,15 +22,6 @@ pub enum Request {
         surface: String,
         key: String,
     },
-    /// 터미널 질의 응답(CPR, DA, DSR 등)을 surface에 보낸다.
-    /// 데스크톱 xterm.js가 출력 속 질의에 답할 때 쓴다. 응답마다 같은
-    /// 종류의 미응답 질의와 짝짓고, 그 질의를 읽은 순간의 전경 프로세스
-    /// 그룹이 지금도 전경일 때만 쓴다 (`zmux_pty::query`).
-    /// 응답 `data.delivered` / `data.dropped`는 쓴 응답 수와 버린 응답 수다.
-    SendReply {
-        surface: String,
-        text: String,
-    },
     CapturePane {
         surface: String,
         scrollback: bool,

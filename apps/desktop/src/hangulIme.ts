@@ -41,18 +41,28 @@ function codePoints(text: string): number {
 
 /**
  * 보류 중인 조합 글자를 관리하는 순수 상태 기계. DOM을 모른다.
- * `emit`은 PTY로 보낼 바이트, `preview`는 화면에 미리 보여줄 글자다.
+ * `emit`은 PTY로 보낼 바이트와 그 바이트의 대상, `preview`는 화면에
+ * 미리 보여줄 글자다. `target`은 지금 입력이 가는 곳(surface)을 알려
+ * 준다. 보류 글자의 대상은 조합이 시작된 순간에 정하고 확정 때까지
+ * 바꾸지 않는다: 조합 중에 대상이 바뀌어도 그 글자는 원래 대상으로 간다.
  */
-export class HangulComposer {
+export class HangulComposer<T = undefined> {
   private pending = ''
-  private readonly emit: (text: string) => void
+  private pendingTarget: T | undefined = undefined
+  private readonly emit: (text: string, target: T) => void
   private readonly preview: (text: string) => void
+  private readonly target: () => T
 
   // 매개변수 속성(constructor(private x))은 쓰지 않는다. Node의 타입
   // 제거 실행(시험)이 지원하지 않는다.
-  constructor(emit: (text: string) => void, preview: (text: string) => void = () => {}) {
+  constructor(
+    emit: (text: string, target: T) => void,
+    preview: (text: string) => void = () => {},
+    target: () => T = () => undefined as T,
+  ) {
     this.emit = emit
     this.preview = preview
+    this.target = target
   }
 
   /** 아직 보내지 않은 조합 글자. */
@@ -66,9 +76,10 @@ export class HangulComposer {
     if (!data) return
     if (isComposableHangul(data)) {
       this.pending = data
+      this.pendingTarget = this.target()
       this.preview(this.pending)
     } else {
-      this.emit(data)
+      this.emit(data, this.target())
     }
   }
 
@@ -82,14 +93,15 @@ export class HangulComposer {
     const pending = this.pending
     if (!pending) {
       if (removed === data) return
-      this.emit('\x7f'.repeat(codePoints(removed)) + data)
+      this.emit('\x7f'.repeat(codePoints(removed)) + data, this.target())
       return
     }
     if (pending.endsWith(removed)) {
       this.pending = pending.slice(0, pending.length - removed.length) + data
     } else if (removed.endsWith(pending)) {
+      // 이미 보낸 글자는 보류 글자와 같은 대상으로 갔다.
       const sent = removed.slice(0, removed.length - pending.length)
-      this.emit('\x7f'.repeat(codePoints(sent)))
+      this.emit('\x7f'.repeat(codePoints(sent)), this.pendingTarget as T)
       this.pending = data
     } else {
       // textarea가 지워지는 등 상태가 어긋났다. 보류 글자를 새 글자로 바꾼다.
@@ -98,13 +110,15 @@ export class HangulComposer {
     this.preview(this.pending)
   }
 
-  /** 보류 중인 글자를 확정해 보낸다. */
+  /** 보류 중인 글자를 조합이 시작된 대상으로 확정해 보낸다. */
   commit(): void {
     if (!this.pending) return
     const text = this.pending
+    const target = this.pendingTarget as T
     this.pending = ''
+    this.pendingTarget = undefined
     this.preview('')
-    this.emit(text)
+    this.emit(text, target)
   }
 
   /**
@@ -116,6 +130,7 @@ export class HangulComposer {
     const chars = [...this.pending]
     chars.pop()
     this.pending = chars.join('')
+    if (!this.pending) this.pendingTarget = undefined
     this.preview(this.pending)
     return true
   }
@@ -123,6 +138,7 @@ export class HangulComposer {
   /** 보내지 않고 버린다 (터미널 정리 때). */
   discard(): void {
     this.pending = ''
+    this.pendingTarget = undefined
     this.preview('')
   }
 }
@@ -154,15 +170,26 @@ const MODIFIER_KEYCODES = new Set([16, 17, 18, 20, 91, 92, 93, 224])
  *
  * xterm의 229 keydown 처리(textarea 비교로 글자를 보내는 경로)는
  * 호출자가 `attachCustomKeyEventHandler`로 막아야 한다.
- * 반환값은 정리 함수다.
+ *
+ * `target`은 지금 입력이 가는 곳(surface)이다. 보류 글자는 조합이
+ * 시작된 순간의 대상으로 보낸다 (HangulComposer). 대상이 바뀔 때
+ * 호출자는 `commit()`을 불러 보류 글자를 먼저 원래 대상으로 확정한다.
  */
-export function attachHangulIme(
+export interface HangulImeHandle {
+  /** 보류 중인 글자를 조합이 시작된 대상으로 지금 확정해 보낸다. */
+  commit(): void
+  /** 모든 처리기를 떼고 보류 글자를 버린다. */
+  detach(): void
+}
+
+export function attachHangulIme<T = undefined>(
   term: ImeTerminal,
   container: HTMLElement,
-  send: (text: string) => void,
-): () => void {
+  send: (text: string, target: T) => void,
+  target: () => T = () => undefined as T,
+): HangulImeHandle {
   const textarea = term.textarea
-  if (!textarea) return () => {}
+  if (!textarea) return { commit() {}, detach() {} }
 
   // 조합 중 글자 미리보기. xterm의 composition-view 스타일을 쓴다.
   const view = document.createElement('div')
@@ -188,7 +215,7 @@ export function attachHangulIme(
     view.classList.add('active')
   }
 
-  const composer = new HangulComposer(send, showPreview)
+  const composer = new HangulComposer<T>(send, showPreview, target)
   // 앞 글자의 에코가 늦게 오면 커서가 나중에 움직인다. 미리보기를 따라 옮긴다.
   const cursorDisp = term.onCursorMove(() => {
     if (composer.composing) showPreview(composer.composing)
@@ -308,7 +335,7 @@ export function attachHangulIme(
   container.addEventListener('compositionend', onCompositionEnd, true)
   container.addEventListener('paste', onCommitEvent, true)
   textarea.addEventListener('blur', onCommitEvent)
-  return () => {
+  const detach = () => {
     cancelCommitTimer()
     container.removeEventListener('keydown', onKeydown, true)
     container.removeEventListener('keypress', onKeypress, true)
@@ -323,4 +350,5 @@ export function attachHangulIme(
     composer.discard()
     view.remove()
   }
+  return { commit: onCommitEvent, detach }
 }

@@ -4,7 +4,8 @@ import '@xterm/xterm/css/xterm.css'
 import { call, callChecked } from './tauri'
 import { useZmuxStore, type PaneInfo } from './store'
 import { buildLayout, type LayoutNode } from './layout'
-import { attachHangulIme } from './hangulIme'
+import { attachHangulIme, type HangulImeHandle } from './hangulIme'
+import { attachReplyRouting, type ReplyRouting } from './replyRouting'
 
 const STATUS_COLORS: Record<string, string> = {
   idle: '#888',
@@ -24,13 +25,13 @@ function statusBadge(status: string): { background: string; label: string } {
  *
  * Input: xterm onData sends raw bytes to the surface through the
  * `send_surface` Tauri command (Enter arrives as \r, Ctrl-C as
- * 0x03 — the PTY line discipline handles them). 터미널 질의 응답은
- * `send_reply`로 따로 보낸다 (질의한 프로그램이 아직 전경일 때만
- * 서버가 쓴다). 한글
- * IME는 확정된 음절만 보낸다 (hangulIme.ts).
+ * 0x03 — the PTY line discipline handles them). 터미널 질의 응답도
+ * 일반 터미널처럼 그대로 보내되, 질의가 들어 있던 출력의 surface로
+ * 보낸다 (replyRouting.ts). 한글 IME는 확정된 음절만 보낸다
+ * (hangulIme.ts).
  * Output: 증분 `capture_raw`를 100ms 간격으로 폴링해 새로 생긴
- * 출력만 `term.write()`로 그린다. 이스케이프를 xterm.js가 직접
- * 해석해야 claude 같은 풀스크린 TUI가 동작한다.
+ * 출력만 `routing.write()`(xterm `term.write`)로 그린다. 이스케이프를
+ * xterm.js가 직접 해석해야 claude 같은 풀스크린 TUI가 동작한다.
  * Focus: xterm.js는 자기 textarea가 포커스돼야 키 입력을 받는다.
  * 그래서 포커스된 pane은 마운트·포커스 변경·클릭 때마다
  * `term.focus()`를 부른다. 이걸 안 하면 실행 직후에는
@@ -55,6 +56,8 @@ function PaneView({
   const termRef = useRef<Terminal | null>(null)
   const renderedRef = useRef('')
   const surfaceIdRef = useRef<string | null>(null)
+  const routingRef = useRef<ReplyRouting | null>(null)
+  const imeRef = useRef<HangulImeHandle | null>(null)
   const [captureError, setCaptureError] = useState<string | null>(null)
   const [inputError, setInputError] = useState<string | null>(null)
   const surface = pane.surfaces.find((s) => s.id === pane.focused_surface) ?? pane.surfaces[0]
@@ -71,13 +74,15 @@ function PaneView({
     termRef.current = term
     renderedRef.current = ''
     // PTY로 보내는 입력과 질의 응답을 한 줄로 세워 차례대로 보낸다.
-    // invoke를 겹쳐 부르면 도착 순서가 보장되지 않는다. 대상 surface는
-    // 입력이 생긴 순간에 정한다: 보내기를 기다리는 동안 pane의 surface가
-    // 바뀌어도 이전 입력은 원래 surface로 간다. 보내는 중에 쌓인 같은
-    // 종류·같은 surface의 입력은 하나로 합친다. 전송이 실패하면(예외나
-    // `ok: false`) pane에 오류를 보이고 콘솔에 남긴 뒤 다음 항목을 계속
-    // 보낸다.
-    type Outgoing = { cmd: 'send_surface' | 'send_reply'; surface: string; text: string }
+    // invoke를 겹쳐 부르면 도착 순서가 보장되지 않는다. 항목마다 대상
+    // surface를 고정한다: 보내기를 기다리는 동안 pane의 surface가 바뀌어도
+    // 이전 입력은 원래 surface로 간다. 보내는 중에 쌓인 같은 종류·같은
+    // surface의 입력은 하나로 합친다. 전송이 실패하면(예외나 `ok: false`)
+    // pane에 오류를 보이고 콘솔에 남긴 뒤 다음 항목을 계속 보낸다.
+    // 오류 표시는 다음 사용자 입력이 성공하거나 사용자가 닫을 때까지
+    // 남긴다 (질의 응답의 성공으로는 지우지 않는다. 사용자가 잃어버린
+    // 입력을 알아야 한다).
+    type Outgoing = { kind: 'input' | 'reply'; surface: string; text: string }
     const queue: Outgoing[] = []
     let sending = false
     let disposed = false
@@ -87,79 +92,61 @@ function PaneView({
       while (queue.length > 0 && !disposed) {
         const item = queue.shift()!
         try {
-          await callChecked(item.cmd, { surface: item.surface, text: item.text })
-          if (!disposed) setInputError(null)
+          await callChecked('send_surface', { surface: item.surface, text: item.text })
+          if (!disposed && item.kind === 'input') setInputError(null)
         } catch (e) {
           const message = e instanceof Error ? e.message : String(e)
-          console.error(`[zmux] ${item.cmd} to ${item.surface} failed:`, message)
+          console.error(`[zmux] send_surface (${item.kind}) to ${item.surface} failed:`, message)
           if (!disposed) setInputError(`${item.surface}: ${message}`)
         }
       }
       sending = false
     }
-    const enqueue = (cmd: Outgoing['cmd'], text: string) => {
+    const enqueue = (kind: Outgoing['kind'], surface: string | null, text: string) => {
       if (!text) return
-      const surface = surfaceIdRef.current
       if (!surface) {
         console.error('[zmux] input dropped: pane has no surface')
         setInputError('입력을 보낼 surface가 없습니다.')
         return
       }
       const last = queue[queue.length - 1]
-      if (last && last.cmd === cmd && last.surface === surface) last.text += text
-      else queue.push({ cmd, surface, text })
+      if (last && last.kind === kind && last.surface === surface) last.text += text
+      else queue.push({ kind, surface, text })
       void pump()
     }
-    const send = (data: string) => enqueue('send_surface', data)
 
-    // 터미널 질의 응답 구분. 출력 속 질의(CPR `ESC[6n`, DA `ESC[c`,
-    // DSR, DECRQM, 창 보고, OSC 색 질의, DECRQSS)에 xterm이 답하면
-    // onData로 나온다. 사용자 입력과 섞이지 않게 질의를 해석하는
-    // 순간에 표시를 해 두고, 그 표시가 있는 onData는 `send_reply`로
-    // 보낸다. 서버는 응답을 같은 종류의 미응답 질의와 짝짓고, 그
-    // 질의를 읽은 순간의 전경 프로세스 그룹이 지금도 전경일 때만
-    // 쓴다. 질의한 프로그램이 끝났거나 작업이 바뀐 뒤의 늦은 응답은
-    // 셸 라인 편집기에 `;1R` 같은 쓰레기로 남으므로 버린다. 셸 내장
-    // read나 claude 같은 TUI는 계속 전경이므로 응답을 받는다.
-    // 질의 해석은 출력 쓰기 태스크 안에서 동기로 끝나므로 표시는
-    // 마이크로태스크에서 지운다 (그 사이에 사용자 입력은 없다).
-    let replyPending = false
-    const markReply = () => {
-      replyPending = true
-      queueMicrotask(() => {
-        replyPending = false
-      })
-      return false // 기본 처리기(실제 응답)를 이어서 실행한다.
-    }
-    const replyHooks = [
-      term.parser.registerCsiHandler({ final: 'c' }, markReply),
-      term.parser.registerCsiHandler({ prefix: '>', final: 'c' }, markReply),
-      term.parser.registerCsiHandler({ final: 'n' }, markReply),
-      term.parser.registerCsiHandler({ prefix: '?', final: 'n' }, markReply),
-      term.parser.registerCsiHandler({ intermediates: '$', final: 'p' }, markReply),
-      term.parser.registerCsiHandler({ prefix: '?', intermediates: '$', final: 'p' }, markReply),
-      term.parser.registerCsiHandler({ final: 't' }, markReply),
-      term.parser.registerDcsHandler({ intermediates: '$', final: 'q' }, markReply),
-      ...[4, 10, 11, 12].map((ident) => term.parser.registerOscHandler(ident, markReply)),
-    ]
-    const dataDisp = term.onData((data) => {
-      enqueue(replyPending ? 'send_reply' : 'send_surface', data)
+    // 사용자 입력은 지금 보이는 surface로 보낸다. 터미널 질의 응답은
+    // 일반 터미널처럼 그대로 PTY에 쓰되, 질의가 들어 있던 출력을 쓴
+    // surface로 보낸다 (replyRouting.ts). 출력 쓰기는 비동기라서 해석
+    // 전에 surface가 바뀔 수 있다.
+    const routing = attachReplyRouting(term, {
+      input: (data) => enqueue('input', surfaceIdRef.current, data),
+      reply: (origin, data) => enqueue('reply', origin, data),
     })
+    routingRef.current = routing
 
     // macOS 한글 IME: 조합 중인 글자는 보류하고 확정된 글자만 한 번
-    // 보낸다. 자세한 동작은 hangulIme.ts에 있다. xterm의 229 keydown
-    // 처리(textarea 비교로 글자를 보내는 경로)는 여기서 막는다.
-    // composition 이벤트 중의 keydown은 xterm이 그대로 처리한다.
+    // 보낸다. 자세한 동작은 hangulIme.ts에 있다. 보류 글자는 조합이
+    // 시작된 surface로 보낸다. xterm의 229 keydown 처리(textarea 비교로
+    // 글자를 보내는 경로)는 여기서 막는다. composition 이벤트 중의
+    // keydown은 xterm이 그대로 처리한다.
     const container = containerRef.current
-    const detachIme = attachHangulIme(term, container, send)
+    const ime = attachHangulIme(
+      term,
+      container,
+      (text, target) => enqueue('input', target, text),
+      () => surfaceIdRef.current,
+    )
+    imeRef.current = ime
     term.attachCustomKeyEventHandler(
       (ev) => !(ev.type === 'keydown' && ev.keyCode === 229 && !ev.isComposing),
     )
     return () => {
       disposed = true
-      detachIme()
-      for (const hook of replyHooks) hook.dispose()
-      dataDisp.dispose()
+      ime.detach()
+      imeRef.current = null
+      routing.dispose()
+      routingRef.current = null
       term.dispose()
       termRef.current = null
     }
@@ -183,6 +170,12 @@ function PaneView({
   // 세션이 길어질수록 폴링이 느려진다. 100ms 간격으로 돌려
   // 입력 에코가 눈에 띄게 늦지 않게 한다. UTF-8 바이트 수는
   // TextEncoder로 잰다 (JS 문자열 길이는 UTF-16 단위라 다르다).
+  // surface가 바뀌면 보류 중인 한글 조합 글자를 먼저 확정한다. 그
+  // 글자는 조합이 시작된 (이전) surface로 간다 (hangulIme.ts).
+  useEffect(() => {
+    imeRef.current?.commit()
+  }, [surface?.id])
+
   useEffect(() => {
     if (!surface) return
     const sid = surface.id
@@ -218,18 +211,20 @@ function PaneView({
         const data = res.data as { output?: string; reset?: boolean } | undefined
         const output = data?.output ?? ''
         const term = termRef.current
-        if (!term) return
+        const routing = routingRef.current
+        if (!term || !routing) return
+        // 출력은 routing.write로 쓴다. 그 출력 속 질의의 응답은 sid로 간다.
         if (data?.reset === undefined) {
           // 옛 백엔드 응답에는 reset이 없다. 전체 버퍼가 온
           // 것이므로 접두사 비교로 새 부분만 그린다.
           const prev = renderedRef.current
           if (output.startsWith(prev)) {
             const next = output.slice(prev.length)
-            if (next) term.write(next)
+            routing.write(sid, next)
             renderedRef.current = output
           } else {
             term.clear()
-            term.write(output)
+            routing.write(sid, output)
             renderedRef.current = output
           }
         } else if (data.reset) {
@@ -238,10 +233,10 @@ function PaneView({
           // 또 답해서 셸에 늦은 답이 입력으로 들어가고, 프롬프트가
           // 다시 그려지며 루프가 될 수 있다.
           term.clear()
-          term.write(output)
+          routing.write(sid, output)
           renderedRef.current = output
         } else if (output) {
-          term.write(output)
+          routing.write(sid, output)
           renderedRef.current += output
         }
       } catch (e) {
@@ -334,8 +329,34 @@ function PaneView({
         </div>
       )}
       {inputError && (
-        <div style={{ background: '#3a1111', color: '#f85149', fontSize: 12, padding: '4px 8px' }}>
-          입력 전송 오류: {inputError}
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            background: '#3a1111',
+            color: '#f85149',
+            fontSize: 12,
+            padding: '4px 8px',
+          }}
+        >
+          <span style={{ flex: 1 }}>입력 전송 오류: {inputError}</span>
+          <button
+            title="오류 표시 닫기"
+            onClick={(e) => {
+              e.stopPropagation()
+              setInputError(null)
+            }}
+            style={{
+              background: 'transparent',
+              color: '#f85149',
+              border: 'none',
+              cursor: 'pointer',
+              fontSize: 14,
+              padding: '0 2px',
+            }}
+          >
+            ×
+          </button>
         </div>
       )}
       <div ref={containerRef} style={{ flex: 1, minHeight: 0 }} />

@@ -108,13 +108,6 @@ fn send_surface(state: State<AppState>, surface: String, text: String) -> Respon
     call(&state, Request::SendSurface { surface, text })
 }
 
-/// xterm.js의 터미널 질의 응답을 보낸다. 서버는 질의한 프로세스
-/// 그룹이 지금도 PTY 전경일 때만 쓴다 (`data.delivered`/`data.dropped`).
-#[tauri::command]
-fn send_reply(state: State<AppState>, surface: String, text: String) -> Response {
-    call(&state, Request::SendReply { surface, text })
-}
-
 #[tauri::command]
 fn send_key_surface(state: State<AppState>, surface: String, key: String) -> Response {
     call(&state, Request::SendKeySurface { surface, key })
@@ -178,7 +171,6 @@ fn main() {
             close_surface,
             close_pane,
             send_surface,
-            send_reply,
             send_key_surface,
             capture_pane,
             capture_raw,

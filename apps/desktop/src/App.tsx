@@ -34,6 +34,24 @@ function statusBadge(status: string): { background: string; label: string } {
  */
 const encoder = new TextEncoder()
 
+/**
+ * IME가 textarea의 글자를 바꿨을 때 PTY로 보낼 키를 만든다.
+ * 공통 접두사 뒤에서 지워진 글자 수만큼 Backspace(0x7f)를 보내고
+ * 새 글자를 보낸다. 예: "한그" → "한글"이면 "\x7f글"이다.
+ * 바뀐 것이 없으면 빈 문자열이다.
+ */
+function replacementKeys(before: string, after: string): string {
+  // textarea는 공백을 NBSP(U+00A0)로 바꿔 담기도 한다.
+  const prev = [...before.replace(/\u00a0/g, ' ')]
+  const next = [...after.replace(/\u00a0/g, ' ')]
+  let same = 0
+  while (same < prev.length && same < next.length && prev[same] === next[same]) same += 1
+  const removed = prev.length - same
+  const added = next.slice(same).join('')
+  if (removed === 0 && added === '') return ''
+  return '\x7f'.repeat(removed) + added
+}
+
 function PaneView({
   pane,
   focused,
@@ -64,7 +82,7 @@ function PaneView({
     term.open(containerRef.current)
     termRef.current = term
     renderedRef.current = ''
-    const dataDisp = term.onData((data) => {
+    const send = (data: string) => {
       const sid = surfaceIdRef.current
       if (!sid) return
       void call('send_surface', { surface: sid, text: data }).catch((e: unknown) => {
@@ -74,8 +92,52 @@ function PaneView({
           backendError: e instanceof Error ? e.message : 'send_surface failed',
         })
       })
+    }
+    // xterm이 keydown/keypress에서 보낸 글자. 같은 키의 input
+    // 이벤트가 같은 이벤트 처리 안에서 뒤따라 오면 이미 보낸
+    // 것이므로 다시 보내지 않는다 (setTimeout 0으로 비운다).
+    let keyData: string | null = null
+    const dataDisp = term.onData((data) => {
+      keyData = data
+      setTimeout(() => {
+        keyData = null
+      }, 0)
+      send(data)
     })
+    // macOS 한글 IME 보정. WKWebView에서 한글 IME는 composition
+    // 이벤트를 내지 않는다. 음절의 첫 자모는 `insertText`로, 그 뒤
+    // 음절 갱신(ㅎ→하→한)은 `insertReplacementText`로 온다. 또
+    // input 이벤트가 keydown(229)보다 먼저 올 때가 있다. xterm.js는
+    // `insertText`만 보내고 그마저 keydown 순서에 따라 보내기도
+    // 안 보내기도 해서 PTY에 "한글" 대신 "ㅎㄱ"이 들어갔다.
+    // 그래서 조합 중이 아닌 텍스트 input은 여기서 직접 처리한다:
+    // textarea 값이 바뀐 만큼 Backspace와 새 글자를 보낸다. xterm의
+    // 같은 경로(input 처리, 229 keydown의 textarea 비교)는 막아서
+    // 두 번 보내지 않게 한다. composition 이벤트를 쓰는 IME는
+    // 그대로 xterm이 처리한다.
+    const container = containerRef.current
+    const textarea = term.textarea
+    let valueBeforeInput = ''
+    const onBeforeInput = (e: Event) => {
+      if (e.target === textarea) valueBeforeInput = textarea.value
+    }
+    const onInput = (e: Event) => {
+      const ev = e as InputEvent
+      if (!textarea || ev.target !== textarea || ev.isComposing) return
+      if (ev.inputType !== 'insertText' && ev.inputType !== 'insertReplacementText') return
+      if (ev.data !== null && ev.data === keyData) return
+      ev.stopPropagation()
+      const keys = replacementKeys(valueBeforeInput, textarea.value)
+      if (keys) send(keys)
+    }
+    container.addEventListener('beforeinput', onBeforeInput, true)
+    container.addEventListener('input', onInput, true)
+    term.attachCustomKeyEventHandler(
+      (ev) => !(ev.type === 'keydown' && ev.keyCode === 229 && !ev.isComposing),
+    )
     return () => {
+      container.removeEventListener('beforeinput', onBeforeInput, true)
+      container.removeEventListener('input', onInput, true)
       dataDisp.dispose()
       term.dispose()
       termRef.current = null

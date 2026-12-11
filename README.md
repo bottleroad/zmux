@@ -61,7 +61,7 @@ cargo test --workspace --offline   # 22개 테스트 (CLI 3 + core 4 + pty 4 + s
 cd apps/desktop
 npm install
 npm run build   # tsc + vite build (이 VM에서 검증됨)
-pnpm tauri dev  # 라이브 창 — GTK/webkit2gtk dev 패키지가 있는 환경에서만 가능
+npm run tauri dev  # 라이브 창 — GTK/webkit2gtk dev 패키지가 있는 환경에서만 가능
 
 # CLI
 cargo run -p zmux-cli -- --help

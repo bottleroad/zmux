@@ -50,7 +50,7 @@
       `apps/desktop/src-tauri`는 루트 워크스페이스에서 제외됐다
       (`Cargo.toml`의 `exclude`, src-tauri 자체 `[workspace]`).
       macOS 개발 머신(또는 GTK/webkit2gtk dev 패키지가 설치된 Linux)에서
-      `cd apps/desktop && pnpm tauri dev`로 라이브 창을 확인해야 한다.
+      `cd apps/desktop && npm run tauri dev`로 라이브 창을 확인해야 한다.
       자세한 실패 원인과 검증 범위는 `docs/REVIEW.md` 2절 참고.
 - [x] **Step 5 — 오케스트레이션 마무리 (2026-12-11)**:
       `Request::ListInbox` + `Request::TeamUp` 추가, CLI `zmux inbox`,
@@ -157,7 +157,7 @@
 
 - [x] **Step 3 — `zmux-server` + CLI 연결**: 완료 (위 1.1 참고).
 - [~] **Step 4 — 데스크톱 pane UI**: 부분 완료 (위 1.1 참고).
-      남은 것: 라이브 Tauri 창 검증 (`pnpm tauri dev`) — 이 VM이 아닌
+      남은 것: 라이브 Tauri 창 검증 (`npm run tauri dev`) — 이 VM이 아닌
       GTK/webkit2gtk dev 패키지가 있는 환경에서.
 - [x] **Step 5 — 오케스트레이션 마무리**: 완료 (위 1.1 참고).
 - [ ] **후속 — 출력 전달 지연 줄이기**: 프런트는 `capture_raw`를 100ms
@@ -242,12 +242,11 @@ vendor를 안 했다면, 오프라인 PC에서 `cargo test --offline --workspace
 
 ```bash
 cd apps/desktop
-# pnpm이 없으면: corepack enable && corepack prepare pnpm@9 --activate
-pnpm install
+npm ci   # 추적 중인 package-lock.json 그대로 설치
 ```
 
-`node_modules/`를 통째로 복사하거나, `pnpm store`를 함께 옮긴다.
-오프라인에서 `pnpm install --offline`을 쓴다.
+`node_modules/`를 통째로 복사하거나, npm 캐시(`~/.npm`)를 함께 옮긴다.
+오프라인에서 `npm ci --offline`을 쓴다.
 Tauri 본체(`src-tauri/`)는 아직 구현되지 않았다. Step 4에서
 `cargo tauri init` 상당의 파일들을 직접 만든다. 인터넷 없이 만들 때는
 이미 받아둔 Tauri 크레이트 버전에 맞춰 `Cargo.toml`을 작성한다.
@@ -430,7 +429,7 @@ zmux/
                                 #   zmux-pty, zmux-server
   Cargo.lock                    # 버전 고정. 지우지 않는다.
   README.md                     # 프로젝트 개요, 스펙 요약, 개발 명령
-  package.json                  # pnpm 워크스페이스 루트 (private)
+  package.json                  # 루트 메타데이터 (private, 워크스페이스 아님)
   .gitignore                    # /target, /node_modules, /dist 등
   docs/
     spec.md                     # MVP 스펙 (무엇을 만들 것인가)
@@ -614,7 +613,7 @@ cargo run -p zmux-cli -- capture-pane --surface surface:2  # hello-zmux 포함
 - [ ] **4.3 빌드와 실행을 확인한다**
   - [x] `cd apps/desktop && npm install && npm run build` 통과
         (`tsc && vite build`, dist 생성).
-  - [ ] `pnpm tauri dev`로 라이브 창 확인 — **이 VM에서는 불가**
+  - [ ] `npm run tauri dev`로 라이브 창 확인 — **이 VM에서는 불가**
         (2절·REVIEW.md 2절의 GTK/webkit2gtk 사유). GTK/webkit2gtk dev
         패키지가 있는 환경에서 확인할 것. 창이 뜨고 pane 2개에 각각 셸
         프롬프트가 보이면 성공이다. 한쪽 pane에 `echo hi`를 치면
@@ -626,7 +625,7 @@ cargo run -p zmux-cli -- capture-pane --surface surface:2  # hello-zmux 포함
 cd apps/desktop
 npm install
 npm run build   # 통과 (이 VM에서 확인됨)
-pnpm tauri dev   # 창이 뜨고 pane 2개 분할, 각 pane에 셸 동작 (미검증)
+npm run tauri dev   # 창이 뜨고 pane 2개 분할, 각 pane에 셸 동작 (미검증)
 ```
 
 ### Step 5 — 오케스트레이션 마무리 (`send-message` + 상태 + `zmux up`)
@@ -723,7 +722,7 @@ cargo run -p zmux-cli --offline -- --help
    네이티브 알림. 이 셋은 MVP가 끝난 뒤에 논의한다.
 7. **새 의존성을 추가하지 않는다.** 특히 오프라인에서 받을 수 없는
    크레이트/npm 패키지를 추가하지 않는다. 꼭 필요하면 2장의 vendor 절차를
-   먼저 밟고, `Cargo.lock` / `pnpm-lock.yaml`을 함께 커밋한다.
+   먼저 밟고, `Cargo.lock` / `apps/desktop/package-lock.json`을 함께 커밋한다.
 
 ## 8. 이 문서를 다른 AI 에이전트에게 넘길 때
 

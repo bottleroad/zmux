@@ -4,6 +4,7 @@ import '@xterm/xterm/css/xterm.css'
 import { call } from './tauri'
 import { useZmuxStore, type PaneInfo } from './store'
 import { buildLayout, type LayoutNode } from './layout'
+import { attachHangulIme } from './hangulIme'
 
 const STATUS_COLORS: Record<string, string> = {
   idle: '#888',
@@ -23,7 +24,9 @@ function statusBadge(status: string): { background: string; label: string } {
  *
  * Input: xterm onData sends raw bytes to the surface through the
  * `send_surface` Tauri command (Enter arrives as \r, Ctrl-C as
- * 0x03 — the PTY line discipline handles them).
+ * 0x03 — the PTY line discipline handles them). 터미널 질의 응답은
+ * `send_reply`로 따로 보낸다 (셸이 전경이면 서버가 버린다). 한글
+ * IME는 확정된 음절만 보낸다 (hangulIme.ts).
  * Output: 증분 `capture_raw`를 100ms 간격으로 폴링해 새로 생긴
  * 출력만 `term.write()`로 그린다. 이스케이프를 xterm.js가 직접
  * 해석해야 claude 같은 풀스크린 TUI가 동작한다.
@@ -33,24 +36,6 @@ function statusBadge(status: string): { background: string; label: string } {
  * 타이핑이 안 된다 (클릭해야만 입력이 됐었다).
  */
 const encoder = new TextEncoder()
-
-/**
- * IME가 textarea의 글자를 바꿨을 때 PTY로 보낼 키를 만든다.
- * 공통 접두사 뒤에서 지워진 글자 수만큼 Backspace(0x7f)를 보내고
- * 새 글자를 보낸다. 예: "한그" → "한글"이면 "\x7f글"이다.
- * 바뀐 것이 없으면 빈 문자열이다.
- */
-function replacementKeys(before: string, after: string): string {
-  // textarea는 공백을 NBSP(U+00A0)로 바꿔 담기도 한다.
-  const prev = [...before.replace(/\u00a0/g, ' ')]
-  const next = [...after.replace(/\u00a0/g, ' ')]
-  let same = 0
-  while (same < prev.length && same < next.length && prev[same] === next[same]) same += 1
-  const removed = prev.length - same
-  const added = next.slice(same).join('')
-  if (removed === 0 && added === '') return ''
-  return '\x7f'.repeat(removed) + added
-}
 
 function PaneView({
   pane,
@@ -82,62 +67,86 @@ function PaneView({
     term.open(containerRef.current)
     termRef.current = term
     renderedRef.current = ''
-    const send = (data: string) => {
-      const sid = surfaceIdRef.current
-      if (!sid) return
-      void call('send_surface', { surface: sid, text: data }).catch((e: unknown) => {
-        // 입력이 조용히 버려지면 "타이핑이 안 된다"로만 보인다.
-        // 배너에 원인을 보여준다.
-        useZmuxStore.setState({
-          backendError: e instanceof Error ? e.message : 'send_surface failed',
-        })
+    // PTY로 보내는 입력과 질의 응답을 한 줄로 세워 차례대로 보낸다.
+    // invoke를 겹쳐 부르면 도착 순서가 보장되지 않는다. 보내는 중에
+    // 쌓인 같은 종류의 입력은 하나로 합친다.
+    type Outgoing = { cmd: 'send_surface' | 'send_reply'; text: string }
+    const queue: Outgoing[] = []
+    let sending = false
+    let disposed = false
+    const pump = async () => {
+      if (sending) return
+      sending = true
+      while (queue.length > 0 && !disposed) {
+        const item = queue.shift()!
+        const sid = surfaceIdRef.current
+        if (!sid) continue
+        try {
+          await call(item.cmd, { surface: sid, text: item.text })
+        } catch (e) {
+          // 입력이 조용히 버려지면 "타이핑이 안 된다"로만 보인다.
+          // 배너에 원인을 보여준다.
+          useZmuxStore.setState({
+            backendError: e instanceof Error ? e.message : `${item.cmd} failed`,
+          })
+        }
+      }
+      sending = false
+    }
+    const enqueue = (cmd: Outgoing['cmd'], text: string) => {
+      if (!text) return
+      const last = queue[queue.length - 1]
+      if (last && last.cmd === cmd) last.text += text
+      else queue.push({ cmd, text })
+      void pump()
+    }
+    const send = (data: string) => enqueue('send_surface', data)
+
+    // 터미널 질의 응답 구분. 출력 속 질의(CPR `ESC[6n`, DA `ESC[c`,
+    // DSR, DECRQM, 창 보고, OSC 색 질의, DECRQSS)에 xterm이 답하면
+    // onData로 나온다. 사용자 입력과 섞이지 않게 질의를 해석하는
+    // 순간에 표시를 해 두고, 그 표시가 있는 onData는 `send_reply`로
+    // 보낸다. 서버는 셸이 PTY 전경이면 응답을 버린다: 셸 라인
+    // 편집기가 응답을 키 입력으로 읽어 `;1R` 같은 쓰레기가 남기
+    // 때문이다. claude 같은 TUI가 전경이면 응답을 그대로 전달한다.
+    // 질의 해석은 출력 쓰기 태스크 안에서 동기로 끝나므로 표시는
+    // 마이크로태스크에서 지운다 (그 사이에 사용자 입력은 없다).
+    let replyPending = false
+    const markReply = () => {
+      replyPending = true
+      queueMicrotask(() => {
+        replyPending = false
       })
+      return false // 기본 처리기(실제 응답)를 이어서 실행한다.
     }
-    // xterm이 keydown/keypress에서 보낸 글자. 같은 키의 input
-    // 이벤트가 같은 이벤트 처리 안에서 뒤따라 오면 이미 보낸
-    // 것이므로 다시 보내지 않는다 (setTimeout 0으로 비운다).
-    let keyData: string | null = null
+    const replyHooks = [
+      term.parser.registerCsiHandler({ final: 'c' }, markReply),
+      term.parser.registerCsiHandler({ prefix: '>', final: 'c' }, markReply),
+      term.parser.registerCsiHandler({ final: 'n' }, markReply),
+      term.parser.registerCsiHandler({ prefix: '?', final: 'n' }, markReply),
+      term.parser.registerCsiHandler({ intermediates: '$', final: 'p' }, markReply),
+      term.parser.registerCsiHandler({ prefix: '?', intermediates: '$', final: 'p' }, markReply),
+      term.parser.registerCsiHandler({ final: 't' }, markReply),
+      term.parser.registerDcsHandler({ intermediates: '$', final: 'q' }, markReply),
+      ...[4, 10, 11, 12].map((ident) => term.parser.registerOscHandler(ident, markReply)),
+    ]
     const dataDisp = term.onData((data) => {
-      keyData = data
-      setTimeout(() => {
-        keyData = null
-      }, 0)
-      send(data)
+      enqueue(replyPending ? 'send_reply' : 'send_surface', data)
     })
-    // macOS 한글 IME 보정. WKWebView에서 한글 IME는 composition
-    // 이벤트를 내지 않는다. 음절의 첫 자모는 `insertText`로, 그 뒤
-    // 음절 갱신(ㅎ→하→한)은 `insertReplacementText`로 온다. 또
-    // input 이벤트가 keydown(229)보다 먼저 올 때가 있다. xterm.js는
-    // `insertText`만 보내고 그마저 keydown 순서에 따라 보내기도
-    // 안 보내기도 해서 PTY에 "한글" 대신 "ㅎㄱ"이 들어갔다.
-    // 그래서 조합 중이 아닌 텍스트 input은 여기서 직접 처리한다:
-    // textarea 값이 바뀐 만큼 Backspace와 새 글자를 보낸다. xterm의
-    // 같은 경로(input 처리, 229 keydown의 textarea 비교)는 막아서
-    // 두 번 보내지 않게 한다. composition 이벤트를 쓰는 IME는
-    // 그대로 xterm이 처리한다.
+
+    // macOS 한글 IME: 조합 중인 글자는 보류하고 확정된 글자만 한 번
+    // 보낸다. 자세한 동작은 hangulIme.ts에 있다. xterm의 229 keydown
+    // 처리(textarea 비교로 글자를 보내는 경로)는 여기서 막는다.
+    // composition 이벤트 중의 keydown은 xterm이 그대로 처리한다.
     const container = containerRef.current
-    const textarea = term.textarea
-    let valueBeforeInput = ''
-    const onBeforeInput = (e: Event) => {
-      if (e.target === textarea) valueBeforeInput = textarea.value
-    }
-    const onInput = (e: Event) => {
-      const ev = e as InputEvent
-      if (!textarea || ev.target !== textarea || ev.isComposing) return
-      if (ev.inputType !== 'insertText' && ev.inputType !== 'insertReplacementText') return
-      if (ev.data !== null && ev.data === keyData) return
-      ev.stopPropagation()
-      const keys = replacementKeys(valueBeforeInput, textarea.value)
-      if (keys) send(keys)
-    }
-    container.addEventListener('beforeinput', onBeforeInput, true)
-    container.addEventListener('input', onInput, true)
+    const detachIme = attachHangulIme(term, container, send)
     term.attachCustomKeyEventHandler(
       (ev) => !(ev.type === 'keydown' && ev.keyCode === 229 && !ev.isComposing),
     )
     return () => {
-      container.removeEventListener('beforeinput', onBeforeInput, true)
-      container.removeEventListener('input', onInput, true)
+      disposed = true
+      detachIme()
+      for (const hook of replyHooks) hook.dispose()
       dataDisp.dispose()
       term.dispose()
       termRef.current = null

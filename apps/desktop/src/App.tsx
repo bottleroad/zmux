@@ -23,10 +23,11 @@ function statusBadge(status: string): { background: string; label: string } {
  * Input: xterm onData sends raw bytes to the surface through the
  * `send_surface` Tauri command (Enter arrives as \r, Ctrl-C as
  * 0x03 — the PTY line discipline handles them).
- * Output: capture_pane (scrollback) is polled every 600 ms and only
- * the not-yet-rendered suffix is written, so output never duplicates.
- * If the scrollback no longer starts with what was rendered (e.g.
- * the backend restarted), the terminal is cleared and redrawn.
+ * Output: `capture_raw` (ANSI 그대로)를 600ms 간격으로 폴링해
+ * 아직 그리지 않은 접미사만 `term.write()`로 그린다. 이스케이프를
+ * xterm.js가 직접 해석해야 claude 같은 풀스크린 TUI가 동작한다.
+ * strip한 텍스트를 쓰면 TUI의 화면 다시 그리기가 전부
+ * 평문으로 쌓여서 화면이 망가진다.
  */
 function PaneView({
   pane,
@@ -72,7 +73,7 @@ function PaneView({
     const sid = surface.id
     const tick = async () => {
       try {
-        const res = await call('capture_pane', { surface: sid, scrollback: true })
+        const res = await call('capture_raw', { surface: sid })
         if (!res.ok) return
         const output = (res.data as { output?: string } | undefined)?.output ?? ''
         const term = termRef.current
@@ -158,6 +159,25 @@ function PaneView({
   )
 }
 
+/**
+ * pane들을 split_direction으로 행(row)으로 묶는다.
+ * 'down'으로 갈라진 pane부터 새 행이 시작되고, 'right'(첫 pane은
+ * 방향 없음)는 같은 행에 이어 붙는다. 방향을 저장만 하고
+ * 렌더링에 안 쓰면 Split down이 Split right와 똑같이 보이는
+ * 버그가 된다 — 예전 레이아웃이 그랬다.
+ */
+function paneRows(panes: PaneInfo[]): PaneInfo[][] {
+  const rows: PaneInfo[][] = []
+  for (const pane of panes) {
+    if (pane.split_direction === 'down' || rows.length === 0) {
+      rows.push([pane])
+    } else {
+      rows[rows.length - 1].push(pane)
+    }
+  }
+  return rows
+}
+
 export default function App() {
   const panes = useZmuxStore((s) => s.panes)
   const focusedPane = useZmuxStore((s) => s.focusedPane)
@@ -171,17 +191,16 @@ export default function App() {
   const [msgText, setMsgText] = useState('')
   const [msgError, setMsgError] = useState<string | null>(null)
 
-  // First load: read panes; if there is only one, split once so the
-  // MVP always opens with the 2-pane layout from the spec.
+  // 첫 로드: pane 목록만 읽는다. pane 1개로 시작한다.
+  // 예전에는 여기서 1개면 자동으로 split right를 해서 항상
+  // 2개로 열렸는데, 그게 기본값이 되길 원하지 않아서 뺐다.
+  // 분할은 상단의 Split right / Split down 버튼으로 한다.
   useEffect(() => {
     if (didInit.current) return
     didInit.current = true
     void (async () => {
       try {
         await refresh()
-        if (useZmuxStore.getState().panes.length === 1) {
-          await newSplit('right')
-        }
       } catch (e) {
         useZmuxStore.setState({
           backendError:
@@ -229,19 +248,23 @@ export default function App() {
           </span>
         )}
       </div>
-      <div style={{ display: 'flex', flex: 1, gap: 4, padding: 4, minHeight: 0 }}>
+      <div style={{ display: 'flex', flexDirection: 'column', flex: 1, gap: 4, padding: 4, minHeight: 0 }}>
         {panes.length === 0 && (
           <div style={{ padding: 16, color: '#888' }}>
             {backendError ? 'No panes — backend not connected.' : 'Loading panes…'}
           </div>
         )}
-        {panes.map((pane) => (
-          <PaneView
-            key={pane.id}
-            pane={pane}
-            focused={pane.id === focusedPane}
-            onFocus={() => void focusPane(pane.id).catch(() => {})}
-          />
+        {paneRows(panes).map((row, i) => (
+          <div key={i} style={{ display: 'flex', flex: 1, gap: 4, minHeight: 0 }}>
+            {row.map((pane) => (
+              <PaneView
+                key={pane.id}
+                pane={pane}
+                focused={pane.id === focusedPane}
+                onFocus={() => void focusPane(pane.id).catch(() => {})}
+              />
+            ))}
+          </div>
         ))}
       </div>
       <div style={{ display: 'flex', gap: 8, padding: '6px 10px', background: '#161616', alignItems: 'center' }}>

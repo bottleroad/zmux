@@ -26,6 +26,12 @@ pub enum Request {
         surface: String,
         scrollback: bool,
     },
+    /// 데스크톱 터미널 렌더링용 raw 캡처. ANSI 이스케이프를 그대로
+    /// 반환해 xterm.js가 해석하게 한다. CLI의 `capture-pane`은
+    /// 읽기 편한 strip 결과를 쓰므로 그대로 둔다.
+    CaptureRaw {
+        surface: String,
+    },
     SendMessage {
         to: String,
         text: String,

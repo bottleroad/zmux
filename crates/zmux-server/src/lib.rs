@@ -464,6 +464,19 @@ impl ServerState {
                     None => err(format!("no pty session for surface: {surface}")),
                 }
             }
+            Request::CaptureRaw { surface } => {
+                self.refresh_dead_surfaces();
+                if self.state.find_surface(&surface).is_none() {
+                    return err(format!("surface not found: {surface}"));
+                }
+                match self.sessions.get(&surface) {
+                    Some(session) => ok(json!({
+                        "surface": surface,
+                        "output": session.capture_raw(),
+                    })),
+                    None => err(format!("no pty session for surface: {surface}")),
+                }
+            }
             Request::SendMessage { to, text } => match self.state.send_message(&to, text, None) {
                 Ok(()) => ok(json!({ "to": to })),
                 Err(e) => err(e),
@@ -903,6 +916,43 @@ mod tests {
         let fresh = ServerState::new();
         assert_eq!(fresh.state.list_panes(None).len(), 1);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn capture_raw_keeps_ansi_escapes() {
+        let mut server = ServerState::new();
+        let res = server.handle_request(Request::SendSurface {
+            surface: "surface:1".to_string(),
+            text: "printf '\\033[31mred\\033[0m\\n'\n".to_string(),
+        });
+        assert!(res.ok, "send failed: {:?}", res.error);
+        let start = Instant::now();
+        let mut saw_raw = false;
+        while start.elapsed() < Duration::from_secs(10) {
+            let res = server.handle_request(Request::CaptureRaw {
+                surface: "surface:1".to_string(),
+            });
+            if let Some(data) = res.data {
+                if data
+                    .get("output")
+                    .and_then(|o| o.as_str())
+                    .map(|o| o.contains("\x1b[31mred"))
+                    .unwrap_or(false)
+                {
+                    saw_raw = true;
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(saw_raw, "capture_raw lost ANSI escapes");
+
+        // 없는 surface는 에러다.
+        let res = server.handle_request(Request::CaptureRaw {
+            surface: "surface:99".to_string(),
+        });
+        assert!(!res.ok);
+        assert_eq!(res.error.as_deref(), Some("surface not found: surface:99"));
     }
 
     #[test]

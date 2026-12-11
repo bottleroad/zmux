@@ -154,3 +154,52 @@ $ zmux identify --json
 - Step 4는 UI와 Tauri 소스까지는 완성됐으나, 이 VM의 시스템 라이브러리
   부족으로 라이브 창 검증이 안 돼 **부분 완료**다.
   `docs/PLAN.md`와 `docs/spec.md`에도 그렇게 기록했다.
+
+## 후속 수정 (2026-12-11 밤, 로컬 실행 피드백)
+
+사용자가 GitHub에서 클론해 `tauri dev`로 실행하고 보고한 문제 3건.
+
+### 1. 기본 2개 pane → 1개로
+원인: `apps/desktop/src/App.tsx` 첫 로드 시 pane이 1개면
+`newSplit('right')`를 자동으로 호출했다. 자동 분할 코드를
+삭제했다. 이제 pane 1개로 시작하고, 분할은 상단 버튼으로 한다.
+(참고: 데스크톱 앱은 `ServerState::new()`로 시작해서 세션
+복원을 안 하므로, 실행할 때마다 1개로 시작한다.)
+
+### 2. Split down도 오른쪽으로 갈라짐
+원인: 백엔드는 방향을 제대로 저장했는데(`SplitDirection::Down`),
+UI가 모든 pane을 하나의 가로 flex 행에 그려서 방향을
+렌더링에 쓰지 않았다. `paneRows()`를 추가해 `split_direction`
+이 `down`인 pane부터 새 행을 시작하게 했다. `right`는 같은
+행에 이어 붙는다.
+
+### 3. claude 같은 에이전트 실행 안 됨
+원인 두 가지:
+- PTY가 로그인/인터랙티브가 아닌 셸을 띄웠다.
+  `CommandBuilder::new(&shell)`만 써서 `~/.zprofile` /
+  `~/.zshrc`를 안 읽고, 그 결과 프로파일에서 PATH에 추가되는
+  위치(`~/.local/bin`, Homebrew `/opt/homebrew/bin`)의 명령을
+  못 찾았다 (`command not found`). 이제 셸을 `shell -l -i`로
+  띄워 일반 터미널과 같은 셸이 된다.
+- 캡처가 ANSI를 전부 strip해서 평문만 xterm에 썼다. claude
+  같은 풀스크린 TUI는 이스케이프로 화면을 그리는데, strip하면
+  다시 그릴 때마다 화면 전체가 평문으로 쌓여서 렌더링이
+  망가진다. `capture_raw`(ANSI 그대로) 경로를 추가했다:
+  `zmux-protocol`의 `Request::CaptureRaw`, `zmux-server` 처리,
+  Tauri `capture_raw` command, `zmux-pty`의 `capture_raw()`.
+  데스크톱 터미널은 이제 raw 출력을 폴링해 xterm.js가
+  이스케이프를 직접 해석한다. CLI `capture-pane`은 읽기 편한
+  strip 결과를 그대로 쓴다.
+
+### 검증
+- `cargo fmt --check` 통과
+- `cargo clippy --workspace --offline -- -D warnings` 경고·에러 0건
+- `cargo test --workspace --offline` **25개 전부 통과**
+  (CLI 3 + core 4 + pty 6 + server 12). 신규 테스트 3개:
+  `spawn_uses_login_shell`(프로파일 소싱 확인 — `$0`은
+  portable-pty가 프로그램 경로로 채워서 판별이 안 돼 프로파일
+  마커로 확인한다), `capture_raw_keeps_ansi`,
+  `capture_raw_keeps_ansi_escapes`(서버).
+- `cd apps/desktop && npm run build` 통과.
+- 라이브 Tauri 창 검증은 여전히 이 VM에서 못 한다(webkit2gtk
+  dev 라이브러리 부재). 사용자가 로컬에서 확인할 것.

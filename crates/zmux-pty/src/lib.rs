@@ -20,6 +20,11 @@ pub trait PtySession: Send {
     fn capture_screen(&self) -> String;
     /// 전체 스크롤백을 반환한다.
     fn capture_scrollback(&self) -> String;
+    /// 전체 출력 버퍼를 ANSI 이스케이프 그대로 반환한다.
+    /// claude 같은 풀스크린 TUI는 커서 이동·색상·대체 화면을
+    /// 이스케이프로 그리므로, strip한 텍스트로는 렌더링이 안 된다.
+    /// xterm.js가 이스케이프를 직접 해석하게 이 값을 쓴다.
+    fn capture_raw(&self) -> String;
     /// 프로세스가 살아있는지 여부.
     fn is_alive(&self) -> bool;
 }
@@ -176,7 +181,16 @@ impl PortablePtySession {
             })
             .map_err(|e| std::io::Error::other(e.to_string()))?;
 
+        // 로그인(-l) + 인터랙티브(-i) 셸로 띄운다. 일반 터미널과
+        // 같은 셸이다. 그냥 셸만 띄우면 로그인 셸이 아니어서
+        // ~/.zprofile / ~/.zshrc 같은 프로파일을 안 읽고, 그 결과
+        // ~/.local/bin 이나 Homebrew(/opt/homebrew/bin)처럼
+        // 프로파일에서 PATH에 추가되는 위치의 명령(claude 등)을
+        // 못 찾는다 (`command not found`). -l -i면 프로파일이
+        // 실행돼 일반 터미널과 같은 PATH가 된다.
         let mut cmd = CommandBuilder::new(&shell);
+        cmd.arg("-l");
+        cmd.arg("-i");
         cmd.env("TERM", "xterm-256color");
         for (k, v) in env {
             cmd.env(k, v);
@@ -255,6 +269,10 @@ impl PtySession for PortablePtySession {
     fn capture_scrollback(&self) -> String {
         let buf = self.buffer.lock().map(|b| b.clone()).unwrap_or_default();
         strip_ansi(&buf)
+    }
+
+    fn capture_raw(&self) -> String {
+        self.buffer.lock().map(|b| b.clone()).unwrap_or_default()
     }
 
     fn is_alive(&self) -> bool {
@@ -351,6 +369,68 @@ mod tests {
         assert!(
             wait_for(&session, "surface:7", Duration::from_secs(10)),
             "env var not visible in shell: {:?}",
+            session.capture_scrollback()
+        );
+    }
+
+    #[test]
+    fn spawn_uses_login_shell() {
+        // 로그인 셸이 프로파일을 읽는지 직접 확인한다.
+        // $0으로는 판별이 안 된다: portable-pty가 argv[0]을
+        // 프로그램 경로(/bin/bash)로 채우기 때문에 로그인
+        // 셸이어도 $0은 "-bash"가 아니라 "/bin/bash"다.
+        let home = std::env::temp_dir().join(format!("zmux-login-test-{}", std::process::id()));
+        std::fs::create_dir_all(&home).expect("create temp home");
+        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".to_string());
+        let profile = if shell.ends_with("zsh") {
+            ".zprofile"
+        } else if shell.ends_with("bash") {
+            ".bash_profile"
+        } else {
+            ".profile"
+        };
+        std::fs::write(home.join(profile), "export ZMUX_LOGIN_MARKER=login-ok\n")
+            .expect("write profile");
+        let old_home = std::env::var("HOME").ok();
+        std::env::set_var("HOME", &home);
+        let mut session = PortablePtySession::spawn_default().expect("spawn shell");
+        session
+            .write("echo \"marker=$ZMUX_LOGIN_MARKER\"\n")
+            .expect("write");
+        let ok = wait_for(&session, "marker=login-ok", Duration::from_secs(10));
+        match old_home {
+            Some(h) => std::env::set_var("HOME", h),
+            None => std::env::remove_var("HOME"),
+        }
+        let _ = std::fs::remove_dir_all(&home);
+        assert!(
+            ok,
+            "login shell did not source profile: {:?}",
+            session.capture_scrollback()
+        );
+    }
+
+    #[test]
+    fn capture_raw_keeps_ansi() {
+        let mut session = PortablePtySession::spawn_default().expect("spawn shell");
+        session
+            .write("printf '\\033[31mred\\033[0m\\n'\n")
+            .expect("write printf");
+        assert!(
+            wait_for(&session, "red", Duration::from_secs(10)),
+            "printf output missing: {:?}",
+            session.capture_scrollback()
+        );
+        // raw 캡처에는 ANSI가 그대로 있어야 TUI가 렌더링된다.
+        assert!(
+            session.capture_raw().contains("\x1b[31mred"),
+            "raw capture lost ANSI escapes: {:?}",
+            session.capture_raw()
+        );
+        // strip한 스크롤백에는 이스케이프가 없어야 한다.
+        assert!(
+            !session.capture_scrollback().contains('\x1b'),
+            "stripped scrollback still has escapes: {:?}",
             session.capture_scrollback()
         );
     }

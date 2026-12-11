@@ -399,6 +399,16 @@ mod tests {
     use super::*;
     use std::time::{Duration, Instant};
 
+    /// 셸을 띄우거나 프로세스 환경변수(HOME, LANG, LC_*)를 바꾸는
+    /// 테스트는 이 잠금을 잡고 차례로 돈다. 병렬로 돌면 한 테스트가
+    /// 바꾼 `LC_ALL=C`나 임시 `HOME`을 다른 테스트의 셸이 물려받아
+    /// 간헐적으로 실패한다 (macOS에서 한글 출력에 U+FFFD가 생겼다).
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    fn env_lock() -> std::sync::MutexGuard<'static, ()> {
+        ENV_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     fn wait_for(session: &PortablePtySession, needle: &str, timeout: Duration) -> bool {
         let start = Instant::now();
         while start.elapsed() < timeout {
@@ -429,6 +439,7 @@ mod tests {
 
     #[test]
     fn spawn_echo_and_capture() {
+        let _env = env_lock();
         let mut session = PortablePtySession::spawn_default().expect("spawn shell");
         assert!(session.is_alive());
         session.write("echo zmux-pty-ok\n").expect("write echo");
@@ -451,6 +462,7 @@ mod tests {
 
     #[test]
     fn spawn_with_env() {
+        let _env = env_lock();
         let mut session = PortablePtySession::spawn(
             None,
             80,
@@ -471,6 +483,7 @@ mod tests {
 
     #[test]
     fn spawn_uses_login_shell() {
+        let _env = env_lock();
         // 로그인 셸이 프로파일을 읽는지 직접 확인한다.
         // $0으로는 판별이 안 된다: portable-pty가 argv[0]을
         // 프로그램 경로(/bin/bash)로 채우기 때문에 로그인
@@ -509,10 +522,16 @@ mod tests {
     #[test]
     fn utf8_locale_for_decides_fallback() {
         // 로케일이 없으면 폴백을 주고, UTF-8이 이미 있으면 안 건든다.
-        assert_eq!(utf8_locale_for(None, None, None), Some("C.UTF-8"));
+        // macOS에는 `C.UTF-8`이 없어서 `en_US.UTF-8`로 폴백한다.
+        let fallback = if cfg!(target_os = "macos") {
+            "en_US.UTF-8"
+        } else {
+            "C.UTF-8"
+        };
+        assert_eq!(utf8_locale_for(None, None, None), Some(fallback));
         assert_eq!(
             utf8_locale_for(Some("C"), Some("C"), Some("C")),
-            Some("C.UTF-8")
+            Some(fallback)
         );
         assert_eq!(utf8_locale_for(None, None, Some("ko_KR.UTF-8")), None);
         assert_eq!(utf8_locale_for(Some("en_US.UTF-8"), None, None), None);
@@ -523,6 +542,7 @@ mod tests {
 
     #[test]
     fn spawn_falls_back_to_utf8_locale() {
+        let _env = env_lock();
         // C 로케일에서는 한글 같은 멀티바이트 입력을 못 다룬다.
         // LANG/LC_*에 UTF-8이 없으면 셸이 UTF-8 로케일로 떠야 한다.
         // (상속 케이스는 순수 함수 테스트에서 확인한다 — 로그인
@@ -554,6 +574,7 @@ mod tests {
 
     #[test]
     fn korean_output_survives_chunk_boundaries() {
+        let _env = env_lock();
         // '한' 3000자(9000바이트)를 한 번에 출력하면 4096바이트
         // read 경계가 멀티바이트 문자 중간에 걸린다. 예전처럼
         // 청크마다 from_utf8_lossy를 쓰면 경계에서 �가 생긴다.
@@ -588,15 +609,20 @@ mod tests {
 
     #[test]
     fn capture_raw_keeps_ansi() {
+        let _env = env_lock();
         let mut session = PortablePtySession::spawn_default().expect("spawn shell");
         session
             .write("printf '\\033[31mred\\033[0m\\n'\n")
             .expect("write printf");
-        assert!(
-            wait_for(&session, "red", Duration::from_secs(10)),
-            "printf output missing: {:?}",
-            session.capture_scrollback()
-        );
+        // "red"를 기다리면 안 된다 — 명령 에코에도 "red"가 있어서
+        // printf가 실행되기 전에 끝날 수 있다 (macOS zsh에서 실패했다).
+        // 실제 출력에만 있는 ESC 바이트까지 기다린다.
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(10)
+            && !session.capture_raw().contains("\x1b[31mred")
+        {
+            std::thread::sleep(Duration::from_millis(100));
+        }
         // raw 캡처에는 ANSI가 그대로 있어야 TUI가 렌더링된다.
         assert!(
             session.capture_raw().contains("\x1b[31mred"),

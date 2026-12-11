@@ -1028,12 +1028,15 @@ mod tests {
     #[test]
     fn capture_raw_incremental() {
         // known_bytes 이후의 출력만 온다. 프런트가 매번 전체
-        // 버퍼를 받지 않게 한다.
+        // 버퍼를 받지 않게 한다. 명령은 printf로 쓴다: `echo
+        // first-line`이면 명령 에코에도 "first-line"이 있어서 실제
+        // 출력 전에 대기가 끝나고, 늦게 온 출력이 두 번째 캡처에
+        // 섞여 실패한다 (macOS zsh에서 실패했다).
         let mut server = ServerState::new();
         server
             .handle_request(Request::SendSurface {
                 surface: "surface:1".to_string(),
-                text: "echo first-line\n".to_string(),
+                text: "printf 'first-%s\\n' line\n".to_string(),
             })
             .data
             .unwrap();
@@ -1084,7 +1087,7 @@ mod tests {
         server
             .handle_request(Request::SendSurface {
                 surface: "surface:1".to_string(),
-                text: "echo second-line\n".to_string(),
+                text: "printf 'second-%s\\n' line\n".to_string(),
             })
             .data
             .unwrap();

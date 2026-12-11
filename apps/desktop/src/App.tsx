@@ -34,6 +34,29 @@ function statusBadge(status: string): { background: string; label: string } {
  */
 const encoder = new TextEncoder()
 
+/**
+ * 터미널 질의 응답인지 본다. xterm.js는 셸이 보낸 질의(커서 위치
+ * `\x1b[6n`, 장치 속성 `\x1b[c` 등)에 CPR `\x1b[24;1R`, DA
+ * `\x1b[?1;2c` 같은 응답을 onData로 내놓는다. 셸 프롬프트(zsh)가
+ * 이 응답을 기대하지 않으면 명령줄에 쓰레기(`;1R`, `1;2c`)로 남아
+ * 엉뚱한 명령을 실행한다. 그래서 응답만으로 이뤄진 onData는
+ * PTY로 보내지 않고 버린다. 붙여넣기처럼 일반 텍스트와 섞인
+ * 경우는 건드리지 않는다 (전체를 응답으로만 이뤄졌을 때만 버림).
+ */
+function isTerminalResponse(data: string): boolean {
+  if (data.length === 0) return false
+  let rest = data
+  while (rest.length > 0) {
+    const m =
+      /^(\x1b\[[0-9;?><=]*[Rcnt]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\))/.exec(
+        rest,
+      )
+    if (!m) return false
+    rest = rest.slice(m[0].length)
+  }
+  return true
+}
+
 function PaneView({
   pane,
   focused,
@@ -67,6 +90,15 @@ function PaneView({
     const dataDisp = term.onData((data) => {
       const sid = surfaceIdRef.current
       if (!sid) return
+      // 풀스크린 TUI(claude 등)는 대체 버퍼를 쓰고 질의 응답이
+      // 필요하므로 그대로 보낸다. 일반 버퍼(셸 프롬프트)에서는
+      // 응답이 쓰레기 입력이 되므로 버린다.
+      if (
+        term.buffer.active !== term.buffer.alternate &&
+        isTerminalResponse(data)
+      ) {
+        return
+      }
       void call('send_surface', { surface: sid, text: data }).catch((e: unknown) => {
         // 입력이 조용히 버려지면 "타이핑이 안 된다"로만 보인다.
         // 배너에 원인을 보여준다.
@@ -106,15 +138,20 @@ function PaneView({
     const sid = surface.id
     // tick이 100ms보다 오래 걸리면 다음 tick이 겹쳐서 같은
     // 출력을 두 번 그릴 수 있다. 겹치는 tick은 건너뛴다.
+    // StrictMode 이중 마운트에서는 setup1의 tick이 끝나기 전에
+    // cleanup1이 돌아도 그 tick이 계속 살아서 같은 출력을 한 번
+    // 더 그린다. cleanup된 tick은 await 뒤에 쓰지 않는다.
     let inFlight = false
+    let cancelled = false
     const tick = async () => {
-      if (inFlight) return
+      if (inFlight || cancelled) return
       inFlight = true
       try {
         const res = await call('capture_raw', {
           surface: sid,
           known_bytes: encoder.encode(renderedRef.current).length,
         })
+        if (cancelled) return
         if (!res.ok) {
           // 출력을 못 가져오면 텅 빈 검은 화면만 보인다. 에러를
           // pane에 보여줘야 원인을 알 수 있다.
@@ -155,7 +192,10 @@ function PaneView({
     }
     void tick()
     const id = setInterval(() => void tick(), 100)
-    return () => clearInterval(id)
+    return () => {
+      cancelled = true
+      clearInterval(id)
+    }
   }, [surface?.id])
 
   const badge = surface ? statusBadge(surface.status) : null
@@ -326,7 +366,20 @@ export default function App() {
   // 2개로 열렸는데, 그게 기본값이 되길 원하지 않아서 뺐다.
   // 분할은 상단의 Split right / Split down 버튼으로 한다.
   useEffect(() => {
-    if (didInit.current) return
+    // StrictMode 이중 마운트(dev): setup1에서 interval을 만들고
+    // cleanup1이 지우는데, setup2에서 didInit이 이미 true라
+    // interval을 안 만들면 pane 목록이 초기 1회만 갱신되고
+    // stale해진다 (죽은 pane이 사라지지 않고 그대로 보인다).
+    // interval 생성은 가드 밖으로 빼서 마운트마다 새로 만든다.
+    // 초기 1회 refresh만 didInit으로 막는다.
+    const id = setInterval(() => {
+      void refresh().catch((e: unknown) => {
+        useZmuxStore.setState({
+          backendError: e instanceof Error ? e.message : 'Tauri backend not connected',
+        })
+      })
+    }, 2000)
+    if (didInit.current) return () => clearInterval(id)
     didInit.current = true
     void (async () => {
       try {
@@ -338,13 +391,6 @@ export default function App() {
         })
       }
     })()
-    const id = setInterval(() => {
-      void refresh().catch((e: unknown) => {
-        useZmuxStore.setState({
-          backendError: e instanceof Error ? e.message : 'Tauri backend not connected',
-        })
-      })
-    }, 2000)
     return () => clearInterval(id)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])

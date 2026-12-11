@@ -368,3 +368,87 @@ xterm.js는 자기 textarea가 포커스돼야 키 입력을 받는다.
 - 라이브 Tauri 창 검증은 여전히 이 VM에서 못 한다. 사용자가
   로컬에서 확인할 것 — 프롬프트가 바로 보이고, 글씨가
   D2Coding으로 바뀌었는지, 클릭 없이 타이핑이 되는지.
+
+## 후속 수정 6차 — 무한 줄바꿈 루프 (영상 분석 + 입력 경로 강화)
+
+### 증상 (사용자 영상 37초, 앞 15초가 핵심)
+- 실행 직후 터미널 왼쪽에 줄이 계속 쌓인다. 8초쯤 되면
+  읽힌다: 프롬프트 `~ ` 뒤에 `exti`가 한 글자씩 찍히고
+  (`ex` → `ext` → `exti`), `zsh: command not found: exti`가
+  반복된다. 프롬프트 색이 초록/빨강으로 바뀐다 (직전 명령
+  실패 표시).
+- 14초쯤 빨간 배너 `출력 오류: surface not found: surface:1`이
+  뜨고 화면이 멈춘다 (15초~21초 프레임이 동일). 셸이 죽어
+  서버가 surface를 닫았는데, 프런트가 그걸 모르고 죽은
+  pane을 계속 보여준 상태다.
+
+### 실험으로 확인한 것 (이 VM, 실제 서버 + headless xterm.js)
+- **tick이 두 개면 출력이 두 배가 된다.** 두 개 tick 루프를
+  같은 터미널에 붙이니 입력 `exti`가 화면에 `eeexttii`로,
+  `command not found: exti`가 두 번 찍혔다. StrictMode 이중
+  마운트에서 setup1의 tick이 cleanup 뒤에도 살아서 쓰는 게
+  같은 종류의 중복이다.
+- **xterm 질의 응답이 zsh 명령줄에 쓰레기로 남는다.**
+  CPR `\x1b[24;1R`을 PTY에 보내면 버퍼에 `\x07;\b;1R`이
+  남고, DA `\x1b[?1;2c`는 `1;2c`를 남긴다. 이 쓰레기는 다음
+  명령에 붙어 `command not found: 1R` 같은 엉뚱한 명령을
+  실행한다. 셸은 스스로 `;1R`을 뱉지 않는다 (무입력 대조
+  실험에서 깨끗함). 한 번 나온 `;1R` 대량 반복은 낡은 서버
+  프로세스가 남아 있던 오염이었고, 깨끗이 띄우면 사라진다.
+  (주의: 서버 시작과 `pkill`을 같은 exec에 넣으면 exec 래퍼
+  자기 명령줄에 서버 경로가 있어 자신을 죽인다. 분리할 것.)
+- **`exti`라는 글자 자체는 터미널 응답이 아니다.**
+  CPR/DA/DSR 응답에는 `exti`가 들어 있지 않고, 앱 코드에도
+  `exit`/`exti` 문자열이 없으며, 서버 `SendSurface`는 텍스트를
+  그대로 쓴다 (변환 없음). 그래서 `exti`가 어디서 타이핑되는지
+  이 VM에서는 재현하지 못했다. 남은 후보는 사용자의 zsh 설정
+  (프롬프트 테마/플러그인)이나 브라우저 textarea의 엉뚱한
+  키 이벤트다. 아래 수정은 그 입력이 어디서 오든 (1) 질의
+  응답 쓰레기를 막고 (2) 중복 그리기를 막고 (3) 죽은 pane을
+  프런트가 바로 알아채게 한다. `exti`가 계속 나오면 깨끗한
+  zsh(`zsh -f`)에서도 나는지, 프롬프트 테마가 뭔지 알려줘야
+  원인을 특정할 수 있다.
+
+### 수정 (`apps/desktop/src/App.tsx`만)
+1. **onData 응답 필터 `isTerminalResponse`.** onData 전체가
+   터미널 질의 응답(CPR `\x1b[..R`, DA `\x1b[..c`, DSR
+   `\x1b[..n`, 창 보고 `\x1b[..t`, OSC 응답)으로만 이뤄졌고
+   일반 버퍼(셸 프롬프트)일 때만 PTY로 안 보내고 버린다.
+   붙여넣기처럼 일반 텍스트와 섞인 경우는 건드리지 않는다.
+   풀스크린 TUI(claude 등)는 대체 버퍼를 쓰는데, 그쪽은
+   질의 응답이 필요하므로 그대로 보낸다
+   (`term.buffer.active === term.buffer.alternate`로 판별).
+2. **tick 취소 가드.** cleanup에서 `cancelled = true`로 하고
+   tick은 `await` 뒤에 `if (cancelled) return`으로 쓰지
+   않는다. StrictMode setup1의 tick이 늦게 끝나도 중복으로
+   안 그린다.
+3. **refresh interval을 `didInit` 가드 밖으로.** dev
+   StrictMode 이중 마운트에서 setup1의 interval이 cleanup1에
+   지워지고 setup2는 가드에 걸려 interval을 안 만들어서,
+   pane 목록이 초기 1회만 갱신되고 stale해졌다. 이제 interval은
+   마운트마다 만들고, 초기 1회 refresh만 didInit으로 막는다.
+   죽은 pane이 사라지지 않고 `surface not found` 배너만
+   남던 상태가 고쳐진다.
+
+### 검증
+- 필터 단위 검사 12/12 통과 (CPR/DA/2차 DA/DSR/연결된 응답은
+  버림, `exti\r`·`echo hi\r`·한 글자·Ctrl-C·ANSI 섞인
+  붙여넣기는 보냄).
+- 라이브 검증 (실제 zsh 서버 + headless xterm): 셸이 DSR
+  질의 `\x1b[6n`을 내보내면 xterm CPR 응답이 1건 버려지고
+  (`dropped: 1`), 버퍼에 `;1R` 쓰레기가 없다. 대체 버퍼에서는
+  응답 1건이 그대로 보내진다 (TUI 동작 유지).
+- tick 취소 검증: 취소된 tick은 쓰지 않고 (`writes: 1`),
+  현재 실행의 출력 마커가 화면에 정확히 1번만 나온다.
+- `cargo test --workspace --offline` **33개 전부 통과**
+  (CLI 3 + core 4 + protocol 1 + pty 9 + server 16).
+  단, 한 번은 `capture_raw_keeps_ansi`가 전체 실행에서
+  타임아웃으로 떨어졌고 단독 실행과 재실행에서는 통과했다
+  (3차 때부터 알려진 플레이키 테스트).
+- `cargo fmt --check` 통과, `cargo clippy --workspace
+  --offline -- -D warnings` 0건, `npm run build` 통과
+  (청크 크기 경고는 기존과 동일).
+- 로컬 확인 항목: pull 뒤 `pnpm tauri dev`를 완전히 껐다가
+  다시 켜고, 실행 직후 줄바꿈 루프가 나는지 본다. 안 나면
+  `exti`를 쳐보고, claude 같은 TUI가 정상 동작하는지 본다.
+  루프가 계속되면 깨끗한 zsh에서 나는지 알려줄 것.

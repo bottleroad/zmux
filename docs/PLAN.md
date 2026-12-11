@@ -105,6 +105,21 @@
       `cargo test --workspace --offline` 33개 통과 + 소켓
       재현으로 수정 전후 확인. 자세한 내용은 `docs/REVIEW.md`
       후속 수정 5차 참고.
+- [x] **로컬 실행 피드백 수정 6차 (2026-12-11 밤)**:
+      무한 줄바꿈 루프 — 영상 분석: `exti`가 한 글자씩 찍히고
+      `command not found: exti` 반복, 14초쯤 셸이 죽어
+      `surface not found: surface:1` 배너 + 화면 멈춤. 실험으로
+      확인한 것: tick 두 개면 출력이 두 배가 된다, xterm 질의
+      응답(CPR/DA)이 zsh 명령줄에 `;1R`/`1;2c` 쓰레기로 남는다,
+      셸은 스스로 `;1R`을 뱉지 않는다. 수정은 `App.tsx`만:
+      onData 응답 필터(일반 버퍼에서만 버리고 대체 버퍼/TUI는
+      그대로 보냄), tick 취소 가드, refresh interval을
+      `didInit` 가드 밖으로. 필터 단위 검사 12/12, 라이브 DSR
+      검증(응답 1건 버림, 쓰레기 없음, 대체 버퍼는 1건 보냄),
+      tick 취소 검증(쓰기 1회), 테스트 33개 통과, clippy 0건,
+      `npm run build` 통과. 단, `exti` 글자 자체의 출처는 이
+      VM에서 재현하지 못했다 (터미널 응답도 아니고 앱 코드에도
+      없음). 자세한 내용은 `docs/REVIEW.md` 후속 수정 6차 참고.
 - [x] **Rust 설치**: rustup stable, `cargo 1.100.1`, `rustc 1.100.1`.
       PATH에 `~/.cargo/bin` 추가가 필요하다 (`--no-modify-path`로 설치됨).
 

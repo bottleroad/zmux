@@ -108,8 +108,8 @@ fn send_surface(state: State<AppState>, surface: String, text: String) -> Respon
     call(&state, Request::SendSurface { surface, text })
 }
 
-/// xterm.js의 터미널 질의 응답을 보낸다. 셸이 전경이면 서버가
-/// 버린다 (`data.delivered == false`).
+/// xterm.js의 터미널 질의 응답을 보낸다. 서버는 질의한 프로세스
+/// 그룹이 지금도 PTY 전경일 때만 쓴다 (`data.delivered`/`data.dropped`).
 #[tauri::command]
 fn send_reply(state: State<AppState>, surface: String, text: String) -> Response {
     call(&state, Request::SendReply { surface, text })

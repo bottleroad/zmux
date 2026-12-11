@@ -5,10 +5,21 @@
 //! 그 버퍼에서 읽는다. ANSI 이스케이프는 버퍼에는 그대로 두되,
 //! 캡처 결과에서는 최소한으로(이스케이프 시퀀스 제거) 다룬다.
 
+pub mod query;
+
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
+use query::{PendingQueries, QueryScanner};
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+/// `write_reply` 결과: 쓴 응답 수와 버린 응답 수.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReplyOutcome {
+    pub delivered: usize,
+    pub dropped: usize,
+}
 
 /// PTY 세션 인터페이스. 구현체는 pane마다 하나씩 가진다.
 pub trait PtySession: Send {
@@ -16,15 +27,16 @@ pub trait PtySession: Send {
     fn write(&mut self, text: &str) -> std::io::Result<()>;
     /// 키를 보낸다. 예: "ctrl-c", "enter"
     fn send_key(&mut self, key: &str) -> std::io::Result<()>;
-    /// 터미널 질의 응답(CPR, DA, DSR 등)을 보낸다. 셸이 전경에 있으면
-    /// 보내지 않고 `Ok(false)`를 반환한다. 보냈으면 `Ok(true)`다.
+    /// 터미널 질의 응답(CPR, DA, DSR 등)을 보낸다.
     ///
-    /// 질의를 보낸 프로그램이 응답을 읽어야 한다. 셸이 전경이면
-    /// 셸 라인 편집기가 응답을 키 입력으로 읽는다. 그러면
-    /// `;1R`, `1;2c` 같은 쓰레기가 명령줄에 남는다. 이 경우는
-    /// 프롬프트가 질의를 출력했거나, 질의한 프로그램이 응답이
-    /// 오기 전에 끝난 경우다 (프런트 폴링 지연이 있다).
-    fn write_reply(&mut self, text: &str) -> std::io::Result<bool>;
+    /// 응답마다 같은 종류의 가장 오래된 미응답 질의와 짝짓는다. 그
+    /// 질의를 PTY에서 읽은 순간의 전경 프로세스 그룹이 지금도 전경일
+    /// 때만 쓴다. 질의한 프로그램이 끝났거나(셸 라인 편집기가 응답을
+    /// 키 입력으로 읽어 `;1R` 같은 쓰레기가 남는다) 작업이 바뀌었으면
+    /// 버린다. 짝이 없는 응답(이미 답한 질의를 다시 그리며 생긴 응답)도
+    /// 버린다. 셸 자신이 질의하고 `read`로 기다리면 셸이 계속 전경이므로
+    /// 응답이 간다. 자세한 규칙은 `query` 모듈에 있다.
+    fn write_reply(&mut self, text: &str) -> std::io::Result<ReplyOutcome>;
     /// 셸 자신이 PTY의 전경 프로세스 그룹인지 반환한다. 알 수
     /// 없으면 `None`이다 (Unix가 아니거나 조회 실패).
     fn shell_in_foreground(&self) -> Option<bool>;
@@ -194,11 +206,26 @@ fn default_shell() -> String {
     "/bin/sh".to_string()
 }
 
+/// PTY의 전경 프로세스 그룹. Unix가 아니거나 조회에 실패하면 `None`이다.
+fn foreground_pgid(master: &Mutex<Box<dyn MasterPty + Send>>) -> Option<i32> {
+    #[cfg(unix)]
+    {
+        master.lock().ok()?.process_group_leader()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = master;
+        None
+    }
+}
+
 /// `portable-pty`로 실제 셸을 띄우는 세션.
 pub struct PortablePtySession {
     writer: Box<dyn Write + Send>,
-    /// 전경 프로세스 그룹 조회(`tcgetpgrp`)에 쓴다.
-    master: Box<dyn MasterPty + Send>,
+    /// 전경 프로세스 그룹 조회(`tcgetpgrp`)에 쓴다. 리더 스레드도 쓴다.
+    master: Arc<Mutex<Box<dyn MasterPty + Send>>>,
+    /// 출력에서 읽었고 아직 답을 받지 않은 질의.
+    queries: Arc<Mutex<PendingQueries>>,
     /// 셸 pid. 셸은 세션 리더라서 pid가 곧 프로세스 그룹 id다.
     shell_pid: Option<u32>,
     child: Arc<Mutex<Box<dyn Child + Send + Sync>>>,
@@ -270,16 +297,37 @@ impl PortablePtySession {
 
         let buffer: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
         let alive = Arc::new(AtomicBool::new(true));
+        let master = Arc::new(Mutex::new(pair.master));
+        let queries = Arc::new(Mutex::new(PendingQueries::default()));
         let buffer_clone = Arc::clone(&buffer);
         let alive_clone = Arc::clone(&alive);
+        let master_clone = Arc::clone(&master);
+        let queries_clone = Arc::clone(&queries);
         std::thread::spawn(move || {
             let mut chunk = [0u8; 4096];
+            let mut scanner = QueryScanner::new();
+            let mut found = Vec::new();
             // 덜 읽힌 UTF-8 시퀀스(다음 read까지 들고 있는다).
             let mut pending: Vec<u8> = Vec::new();
             loop {
                 match reader.read(&mut chunk) {
                     Ok(0) => break, // EOF: 셸 종료
                     Ok(n) => {
+                        // 질의는 버퍼에 넣기 전에 기록한다. 질의를 읽은
+                        // 순간의 전경 그룹이 질의한 프로그램이다. 버퍼에서
+                        // 질의가 보이면 기록도 이미 있다 (프런트와 시험이
+                        // 이 순서에 기댄다).
+                        found.clear();
+                        scanner.feed(&chunk[..n], &mut found);
+                        if !found.is_empty() {
+                            let pgid = foreground_pgid(&master_clone);
+                            let now = Instant::now();
+                            if let Ok(mut q) = queries_clone.lock() {
+                                for kind in &found {
+                                    q.record(*kind, pgid, now);
+                                }
+                            }
+                        }
                         pending.extend_from_slice(&chunk[..n]);
                         // 청크마다 from_utf8_lossy를 쓰면 안 된다:
                         // '한' 같은 3바이트 문자가 4096바이트 경계에서
@@ -336,7 +384,8 @@ impl PortablePtySession {
 
         Ok(Self {
             writer,
-            master: pair.master,
+            master,
+            queries,
             shell_pid,
             child: Arc::new(Mutex::new(child)),
             buffer,
@@ -359,25 +408,39 @@ impl PtySession for PortablePtySession {
         self.writer.flush()
     }
 
-    fn write_reply(&mut self, text: &str) -> std::io::Result<bool> {
-        if self.shell_in_foreground() == Some(true) {
-            return Ok(false);
+    fn write_reply(&mut self, text: &str) -> std::io::Result<ReplyOutcome> {
+        let mut outcome = ReplyOutcome::default();
+        let now = Instant::now();
+        let current = foreground_pgid(&self.master);
+        for (kind, part) in query::split_replies(text) {
+            let asked_by = match kind {
+                Some(kind) => self.queries.lock().ok().and_then(|mut q| q.take(kind, now)),
+                None => None,
+            };
+            // 짝이 있고, 질의한 그룹이 지금도 전경이면 쓴다. 그룹을 알 수
+            // 없는 환경(Unix가 아님)에서는 짝만 있으면 쓴다.
+            let deliver = match asked_by {
+                Some(Some(pgid)) => current == Some(pgid),
+                Some(None) => true,
+                None => false,
+            };
+            if deliver {
+                self.writer.write_all(part.as_bytes())?;
+                outcome.delivered += 1;
+            } else {
+                outcome.dropped += 1;
+            }
         }
-        self.write(text)?;
-        Ok(true)
+        if outcome.delivered > 0 {
+            self.writer.flush()?;
+        }
+        Ok(outcome)
     }
 
     fn shell_in_foreground(&self) -> Option<bool> {
-        #[cfg(unix)]
-        {
-            let leader = self.master.process_group_leader()?;
-            let shell = self.shell_pid?;
-            Some(leader as i64 == shell as i64)
-        }
-        #[cfg(not(unix))]
-        {
-            None
-        }
+        let leader = foreground_pgid(&self.master)?;
+        let shell = self.shell_pid?;
+        Some(leader as i64 == shell as i64)
     }
 
     fn capture_screen(&self) -> String {
@@ -585,36 +648,15 @@ mod tests {
         );
     }
 
-    /// 셸 프롬프트에 온 질의 응답은 셸 입력으로 들어가면 안 된다.
-    /// 예전에는 xterm의 CPR 응답 `ESC[24;1R`이 zsh 명령줄에
-    /// `;1R` 쓰레기로 남아 다음 명령에 붙었다.
-    #[test]
-    fn reply_is_dropped_while_shell_is_foreground() {
-        let _env = env_lock();
-        let home = temp_home("reply-shell");
-        let mut session = spawn_isolated(&home);
-        session.write("echo ready-$((40+2))\n").expect("write");
-        assert!(wait_for(&session, "ready-42", Duration::from_secs(10)));
-        assert!(
-            wait_until(Duration::from_secs(5), || session.shell_in_foreground()
-                == Some(true)),
-            "shell is not the foreground process group"
-        );
+    /// 출력(raw)에 질의 바이트가 보일 때까지 기다린다. 리더 스레드는
+    /// 질의를 기록한 뒤에 버퍼에 넣으므로, 보이면 기록도 있다.
+    fn wait_for_query(session: &PortablePtySession, query: &str, count: usize) -> bool {
+        wait_until(Duration::from_secs(10), || {
+            session.capture_raw().matches(query).count() >= count
+        })
+    }
 
-        let delivered = session.write_reply("\x1b[24;1R").expect("write reply");
-        assert!(!delivered, "reply reached the shell line editor");
-        let delivered = session.write_reply("\x1b[?1;2c").expect("write reply");
-        assert!(!delivered, "reply reached the shell line editor");
-
-        // 응답이 셸에 들어갔다면 다음 명령 앞에 `1R`, `1;2c`가 붙는다.
-        session.write("echo after-$((1+1))\n").expect("write");
-        assert!(
-            wait_for(&session, "after-2", Duration::from_secs(10)),
-            "command after the reply did not run: {:?}",
-            session.capture_scrollback()
-        );
-        let out = session.capture_scrollback();
-        let _ = std::fs::remove_dir_all(&home);
+    fn assert_no_reply_garbage(out: &str) {
         assert!(
             !out.contains("1R"),
             "reply leaked into shell input: {out:?}"
@@ -629,6 +671,104 @@ mod tests {
         );
     }
 
+    /// 짝이 되는 질의가 없는 응답은 버린다. 예: pane을 다시 만들며 옛
+    /// 출력을 다시 그릴 때 xterm이 옛 질의에 또 답한 경우.
+    #[test]
+    fn unsolicited_reply_is_dropped() {
+        let _env = env_lock();
+        let home = temp_home("reply-unsolicited");
+        let mut session = spawn_isolated(&home);
+        session.write("echo ready-$((40+2))\n").expect("write");
+        assert!(wait_for(&session, "ready-42", Duration::from_secs(10)));
+
+        let outcome = session
+            .write_reply("\x1b[24;1R\x1b[?1;2c")
+            .expect("write reply");
+        assert_eq!(
+            outcome,
+            ReplyOutcome {
+                delivered: 0,
+                dropped: 2
+            }
+        );
+
+        session.write("echo after-$((1+1))\n").expect("write");
+        assert!(
+            wait_for(&session, "after-2", Duration::from_secs(10)),
+            "command after the reply did not run: {:?}",
+            session.capture_scrollback()
+        );
+        let out = session.capture_scrollback();
+        let _ = std::fs::remove_dir_all(&home);
+        assert_no_reply_garbage(&out);
+    }
+
+    /// 질의한 프로그램이 응답을 받기 전에 끝나면 늦은 응답은 셸 프롬프트로
+    /// 가면 안 된다. 예전에는 xterm의 CPR 응답 `ESC[24;1R`이 zsh 명령줄에
+    /// `;1R` 쓰레기로 남아 다음 명령에 붙었다.
+    #[test]
+    fn late_reply_after_program_exit_is_dropped() {
+        let _env = env_lock();
+        let home = temp_home("reply-late");
+        let mut session = spawn_isolated(&home);
+        session
+            .write("sh -c 'printf \"\\033[6n\\033[c\"'; echo done-$((1+1))\n")
+            .expect("write");
+        assert!(wait_for_query(&session, "\x1b[6n", 1));
+        assert!(wait_for(&session, "done-2", Duration::from_secs(10)));
+        assert!(
+            wait_until(Duration::from_secs(5), || session.shell_in_foreground()
+                == Some(true)),
+            "shell is not the foreground process group"
+        );
+
+        let outcome = session
+            .write_reply("\x1b[24;1R\x1b[?1;2c")
+            .expect("write reply");
+        assert_eq!(
+            outcome,
+            ReplyOutcome {
+                delivered: 0,
+                dropped: 2
+            }
+        );
+
+        session.write("echo after-$((1+1))\n").expect("write");
+        assert!(
+            wait_for(&session, "after-2", Duration::from_secs(10)),
+            "command after the reply did not run: {:?}",
+            session.capture_scrollback()
+        );
+        let out = session.capture_scrollback();
+        let _ = std::fs::remove_dir_all(&home);
+        assert_no_reply_garbage(&out);
+    }
+
+    /// 셸 내장 `read`가 직접 질의하고 응답을 기다리면 응답이 가야 한다.
+    /// 셸이 질의했고 셸이 계속 전경이다.
+    #[test]
+    fn shell_builtin_read_gets_reply() {
+        let _env = env_lock();
+        let home = temp_home("reply-read");
+        let mut session = spawn_isolated(&home);
+        session
+            .write("printf '\\033[6n'; read -rs -d R r; echo \"got${r:1}\"\n")
+            .expect("write");
+        assert!(wait_for_query(&session, "\x1b[6n", 1));
+        let outcome = session.write_reply("\x1b[24;1R").expect("write reply");
+        assert_eq!(
+            outcome,
+            ReplyOutcome {
+                delivered: 1,
+                dropped: 0
+            }
+        );
+        let ok = wait_for(&session, "got[24;1", Duration::from_secs(10));
+        let out = session.capture_scrollback();
+        let _ = std::fs::remove_dir_all(&home);
+        assert!(ok, "builtin read did not get the reply: {out:?}");
+    }
+
     /// 전경 프로그램(TUI)이 질의했으면 응답이 그 프로그램에 가야 한다.
     /// 응답을 그대로 읽어 파일에 쓰는 프로그램으로 확인한다.
     #[test]
@@ -637,26 +777,23 @@ mod tests {
         let home = temp_home("reply-tui");
         let out_file = home.join("reply.bin");
         let mut session = spawn_isolated(&home);
-        // raw 모드로 7바이트(`ESC[24;1R` 길이)를 읽는다. 셸 TUI가
-        // 질의 응답을 읽는 방식과 같다.
+        // raw 모드로 바꾼 뒤 질의하고 7바이트(`ESC[24;1R` 길이)를 읽는다.
+        // TUI가 질의 응답을 읽는 방식과 같다.
         session
             .write(&format!(
-                "sh -c 'stty -icanon -echo min 1; dd bs=1 count=7 of={} 2>/dev/null; stty sane; echo got-$((1+1))'\n",
+                "sh -c 'stty -icanon -echo min 1; printf \"\\033[6n\"; dd bs=1 count=7 of={} 2>/dev/null; stty sane; echo got-$((1+1))'\n",
                 out_file.display()
             ))
             .expect("write");
-        assert!(
-            wait_until(Duration::from_secs(10), || session.shell_in_foreground()
-                == Some(false)),
-            "reader program did not become the foreground process group"
-        );
-        // stty가 끝나기 전에 보내면 cooked 모드에서 에코된다.
-        // 전경이 된 뒤 조금 기다린다.
-        std::thread::sleep(Duration::from_millis(300));
-        let delivered = session.write_reply("\x1b[24;1R").expect("write reply");
-        assert!(
-            delivered,
-            "reply was dropped although a program is in foreground"
+        assert!(wait_for_query(&session, "\x1b[6n", 1));
+        assert_eq!(session.shell_in_foreground(), Some(false));
+        let outcome = session.write_reply("\x1b[24;1R").expect("write reply");
+        assert_eq!(
+            outcome,
+            ReplyOutcome {
+                delivered: 1,
+                dropped: 0
+            }
         );
         assert!(
             wait_for(&session, "got-2", Duration::from_secs(10)),
@@ -666,6 +803,45 @@ mod tests {
         let got = std::fs::read(&out_file).unwrap_or_default();
         let _ = std::fs::remove_dir_all(&home);
         assert_eq!(got, b"\x1b[24;1R");
+    }
+
+    /// 질의한 작업을 Ctrl-Z로 멈추면 늦은 응답은 셸로 가면 안 된다.
+    #[test]
+    fn reply_after_job_switch_is_dropped() {
+        let _env = env_lock();
+        let home = temp_home("reply-job");
+        let mut session = spawn_isolated(&home);
+        session
+            .write("sh -c 'printf \"\\033[6n\"; sleep 30'\n")
+            .expect("write");
+        assert!(wait_for_query(&session, "\x1b[6n", 1));
+        assert_eq!(session.shell_in_foreground(), Some(false));
+        session.write("\x1a").expect("ctrl-z");
+        assert!(
+            wait_until(Duration::from_secs(10), || session.shell_in_foreground()
+                == Some(true)),
+            "shell did not take the foreground after ctrl-z"
+        );
+        let outcome = session.write_reply("\x1b[24;1R").expect("write reply");
+        assert_eq!(
+            outcome,
+            ReplyOutcome {
+                delivered: 0,
+                dropped: 1
+            }
+        );
+
+        session
+            .write("kill -9 %1; echo after-$((1+1))\n")
+            .expect("write");
+        assert!(
+            wait_for(&session, "after-2", Duration::from_secs(10)),
+            "command after the reply did not run: {:?}",
+            session.capture_scrollback()
+        );
+        let out = session.capture_scrollback();
+        let _ = std::fs::remove_dir_all(&home);
+        assert_no_reply_garbage(&out);
     }
 
     #[test]

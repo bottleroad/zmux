@@ -455,7 +455,11 @@ impl ServerState {
                 }
                 match self.sessions.get_mut(&surface) {
                     Some(session) => match session.write_reply(&text) {
-                        Ok(delivered) => ok(json!({ "surface": surface, "delivered": delivered })),
+                        Ok(outcome) => ok(json!({
+                            "surface": surface,
+                            "delivered": outcome.delivered,
+                            "dropped": outcome.dropped,
+                        })),
                         Err(e) => err(format!("failed to write reply to surface {surface}: {e}")),
                     },
                     None => err(format!("no pty session for surface: {surface}")),
@@ -1239,7 +1243,7 @@ mod tests {
     }
 
     #[test]
-    fn send_reply_is_dropped_at_shell_prompt() {
+    fn unsolicited_send_reply_is_dropped() {
         let mut server = ServerState::new();
         // 셸이 전경을 잡을 때까지 기다린다.
         let start = Instant::now();
@@ -1253,7 +1257,10 @@ mod tests {
             text: "\x1b[24;1R".to_string(),
         });
         assert!(res.ok, "send_reply failed: {:?}", res.error);
-        assert_eq!(res.data.unwrap()["delivered"], json!(false));
+        // 짝이 되는 질의가 없으므로 버린다.
+        let data = res.data.unwrap();
+        assert_eq!(data["delivered"], json!(0));
+        assert_eq!(data["dropped"], json!(1));
 
         let res = server.handle_request(Request::SendReply {
             surface: "surface:99".to_string(),

@@ -112,6 +112,7 @@ fn print_help() {
     println!("  zmux list-pane-surfaces --pane pane:1");
     println!("  zmux new-split right|down");
     println!("  zmux focus-pane --pane pane:2");
+    println!("  zmux close-pane --pane pane:2");
     println!("  zmux close-surface --surface surface:22");
     println!("  zmux send-surface --surface surface:22 \"echo hi\\n\"");
     println!("  zmux capture-pane --surface surface:22 [--scrollback]");
@@ -362,6 +363,11 @@ fn main() {
             let pane = required_flag(&args, "--pane", "zmux focus-pane --pane pane:2");
             run(Request::FocusPane { pane: pane.clone() });
             println!("focused {pane}");
+        }
+        "close-pane" => {
+            let pane = required_flag(&args, "--pane", "zmux close-pane --pane pane:2");
+            run(Request::ClosePane { pane: pane.clone() });
+            println!("closed {pane}");
         }
         "close-surface" => {
             let surface = required_flag(

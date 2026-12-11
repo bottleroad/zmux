@@ -69,6 +69,16 @@
       `cargo test --workspace --offline` **22개 전부 통과**
       (CLI 3 + core 4 + pty 4 + server 11), `npm run build` 통과.
       리뷰 결과와 수정 내역은 `docs/REVIEW.md`에 있다.
+- [x] **로컬 실행 피드백 수정 2차 (2026-12-11 밤)**:
+      중첩 분할(부모 pane 영역 안에서만 갈라짐 — `Pane.split_from` +
+      데스크톱 `buildLayout` 이진 트리), `exit` 시 pane 자동 닫기
+      (죽은 셸은 `error` 표시가 아니라 pane을 닫는다 — Step 5.2
+      동작 변경), 우클릭 메뉴(Split right/down, Close pane) + 헤더
+      × 버튼 + `ClosePane` 요청/CLI `close-pane`/Tauri `close_pane`.
+      `cargo test --workspace --offline` 27개 통과 + 레이아웃
+      트리 node 테스트 6건 + 서버 E2E(`exit`→pane 닫힘,
+      `close-pane` 동작) 확인. 자세한 내용은 `docs/REVIEW.md`
+      후속 수정 2차 참고.
 - [x] **Rust 설치**: rustup stable, `cargo 1.100.1`, `rustc 1.100.1`.
       PATH에 `~/.cargo/bin` 추가가 필요하다 (`--no-modify-path`로 설치됨).
 

@@ -47,6 +47,11 @@ pub enum Request {
     CloseSurface {
         surface: String,
     },
+    /// pane 닫기 (안의 surface 세션도 함께 정리한다).
+    /// 우클릭 메뉴 / 헤더 × 버튼에서 쓴다.
+    ClosePane {
+        pane: String,
+    },
     /// Step 5.1 — inbox 조회. 선택: ListInbox 요청을 추가하는 방식을 택했다.
     /// (대안인 CapturePane 응답에 inbox를 포함시키는 방식은 쓰지 않는다.
     /// inbox는 출력과 무관한 오케스트레이션 상태라 별도 요청이 깔끔하다.)

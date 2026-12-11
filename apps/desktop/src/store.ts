@@ -21,6 +21,8 @@ export interface PaneInfo {
   surfaces: SurfaceInfo[]
   focused_surface: string | null
   split_direction: 'right' | 'down' | null
+  /** 이 pane을 만들 때 갈라진 부모 pane id. 첫 pane은 null. */
+  split_from: string | null
 }
 
 interface ZmuxStore {
@@ -33,6 +35,7 @@ interface ZmuxStore {
   refresh: () => Promise<void>
   focusPane: (paneId: string) => Promise<void>
   newSplit: (direction: 'right' | 'down') => Promise<void>
+  closePane: (paneId: string) => Promise<void>
 }
 
 function asRecord(v: unknown): Record<string, unknown> {
@@ -74,6 +77,12 @@ export const useZmuxStore = create<ZmuxStore>()((set, get) => ({
   newSplit: async (direction: 'right' | 'down') => {
     const res = await call('new_split', { direction })
     if (!res.ok) throw new Error(res.error ?? 'new_split failed')
+    await get().refresh()
+  },
+
+  closePane: async (paneId: string) => {
+    const res = await call('close_pane', { pane: paneId })
+    if (!res.ok) throw new Error(res.error ?? 'close_pane failed')
     await get().refresh()
   },
 }))

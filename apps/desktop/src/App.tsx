@@ -3,6 +3,7 @@ import { Terminal } from '@xterm/xterm'
 import '@xterm/xterm/css/xterm.css'
 import { call } from './tauri'
 import { useZmuxStore, type PaneInfo } from './store'
+import { buildLayout, type LayoutNode } from './layout'
 
 const STATUS_COLORS: Record<string, string> = {
   idle: '#888',
@@ -33,10 +34,14 @@ function PaneView({
   pane,
   focused,
   onFocus,
+  onClose,
+  onContextMenu,
 }: {
   pane: PaneInfo
   focused: boolean
   onFocus: () => void
+  onClose: () => void
+  onContextMenu: (x: number, y: number) => void
 }) {
   const containerRef = useRef<HTMLDivElement>(null)
   const termRef = useRef<Terminal | null>(null)
@@ -101,11 +106,16 @@ function PaneView({
   return (
     <div
       onClick={onFocus}
+      onContextMenu={(e) => {
+        e.preventDefault()
+        onContextMenu(e.clientX, e.clientY)
+      }}
       style={{
         flex: 1,
         display: 'flex',
         flexDirection: 'column',
         minWidth: 0,
+        minHeight: 0,
         border: focused ? '2px solid #2f81f7' : '2px solid #333',
         background: '#111',
       }}
@@ -138,6 +148,24 @@ function PaneView({
             <span style={{ color: '#aaa', overflow: 'hidden', textOverflow: 'ellipsis' }}>
               {surface.last_log}
             </span>
+            <button
+              title="Close pane"
+              onClick={(e) => {
+                e.stopPropagation()
+                onClose()
+              }}
+              style={{
+                marginLeft: 'auto',
+                background: 'transparent',
+                color: '#aaa',
+                border: 'none',
+                cursor: 'pointer',
+                fontSize: 14,
+                padding: '0 2px',
+              }}
+            >
+              ×
+            </button>
           </>
         )}
       </div>
@@ -159,23 +187,59 @@ function PaneView({
   )
 }
 
-/**
- * pane들을 split_direction으로 행(row)으로 묶는다.
- * 'down'으로 갈라진 pane부터 새 행이 시작되고, 'right'(첫 pane은
- * 방향 없음)는 같은 행에 이어 붙는다. 방향을 저장만 하고
- * 렌더링에 안 쓰면 Split down이 Split right와 똑같이 보이는
- * 버그가 된다 — 예전 레이아웃이 그랬다.
- */
-function paneRows(panes: PaneInfo[]): PaneInfo[][] {
-  const rows: PaneInfo[][] = []
-  for (const pane of panes) {
-    if (pane.split_direction === 'down' || rows.length === 0) {
-      rows.push([pane])
-    } else {
-      rows[rows.length - 1].push(pane)
-    }
+/** 분할 트리의 한 노드를 그린다. 잎은 터미널 pane, 분할은 방향대로 나눈 flex다. */
+function LayoutView({
+  node,
+  focusedPane,
+  onFocus,
+  onClose,
+  onContextMenu,
+}: {
+  node: LayoutNode
+  focusedPane: string | null
+  onFocus: (paneId: string) => void
+  onClose: (paneId: string) => void
+  onContextMenu: (paneId: string, x: number, y: number) => void
+}) {
+  if (node.kind === 'pane') {
+    const pane = node.pane
+    return (
+      <PaneView
+        pane={pane}
+        focused={pane.id === focusedPane}
+        onFocus={() => onFocus(pane.id)}
+        onClose={() => onClose(pane.id)}
+        onContextMenu={(x, y) => onContextMenu(pane.id, x, y)}
+      />
+    )
   }
-  return rows
+  return (
+    <div
+      style={{
+        flex: 1,
+        display: 'flex',
+        flexDirection: node.direction === 'down' ? 'column' : 'row',
+        gap: 4,
+        minWidth: 0,
+        minHeight: 0,
+      }}
+    >
+      <LayoutView
+        node={node.first}
+        focusedPane={focusedPane}
+        onFocus={onFocus}
+        onClose={onClose}
+        onContextMenu={onContextMenu}
+      />
+      <LayoutView
+        node={node.second}
+        focusedPane={focusedPane}
+        onFocus={onFocus}
+        onClose={onClose}
+        onContextMenu={onContextMenu}
+      />
+    </div>
+  )
 }
 
 export default function App() {
@@ -186,10 +250,12 @@ export default function App() {
   const refresh = useZmuxStore((s) => s.refresh)
   const focusPane = useZmuxStore((s) => s.focusPane)
   const newSplit = useZmuxStore((s) => s.newSplit)
+  const closePane = useZmuxStore((s) => s.closePane)
   const didInit = useRef(false)
   const [msgTarget, setMsgTarget] = useState('')
   const [msgText, setMsgText] = useState('')
   const [msgError, setMsgError] = useState<string | null>(null)
+  const [menu, setMenu] = useState<{ x: number; y: number; paneId: string } | null>(null)
 
   // 첫 로드: pane 목록만 읽는다. pane 1개로 시작한다.
   // 예전에는 여기서 1개면 자동으로 split right를 해서 항상
@@ -222,6 +288,23 @@ export default function App() {
   const allSurfaces = panes.flatMap((p) => p.surfaces)
   const target = msgTarget || allSurfaces[1]?.id || allSurfaces[0]?.id || ''
 
+  // 우클릭 메뉴 동작: 메뉴가 뜬 pane을 먼저 포커스하고 갈라야
+  // 그 pane의 영역 안에서 갈라진다. 분할은 항상 포커스된 pane 기준이다.
+  const splitFromMenu = async (dir: 'right' | 'down') => {
+    if (!menu) return
+    const paneId = menu.paneId
+    setMenu(null)
+    await focusPane(paneId).catch(() => {})
+    await newSplit(dir).catch(() => {})
+  }
+
+  const closeFromMenu = async () => {
+    if (!menu) return
+    const paneId = menu.paneId
+    setMenu(null)
+    await closePane(paneId).catch(() => {})
+  }
+
   const sendMsg = async () => {
     if (!target || !msgText.trim()) return
     try {
@@ -248,24 +331,28 @@ export default function App() {
           </span>
         )}
       </div>
-      <div style={{ display: 'flex', flexDirection: 'column', flex: 1, gap: 4, padding: 4, minHeight: 0 }}>
-        {panes.length === 0 && (
+      <div style={{ display: 'flex', flex: 1, gap: 4, padding: 4, minHeight: 0 }}>
+        {panes.length === 0 ? (
           <div style={{ padding: 16, color: '#888' }}>
-            {backendError ? 'No panes — backend not connected.' : 'Loading panes…'}
+            {backendError ? 'No panes — backend not connected.' : 'No panes yet.'}
+            {!backendError && (
+              <div style={{ marginTop: 8 }}>
+                <button onClick={() => void newSplit('right')}>New terminal</button>
+              </div>
+            )}
           </div>
+        ) : (
+          buildLayout(panes).map((node, i) => (
+            <LayoutView
+              key={i}
+              node={node}
+              focusedPane={focusedPane}
+              onFocus={(paneId) => void focusPane(paneId).catch(() => {})}
+              onClose={(paneId) => void closePane(paneId).catch(() => {})}
+              onContextMenu={(paneId, x, y) => setMenu({ x, y, paneId })}
+            />
+          ))
         )}
-        {paneRows(panes).map((row, i) => (
-          <div key={i} style={{ display: 'flex', flex: 1, gap: 4, minHeight: 0 }}>
-            {row.map((pane) => (
-              <PaneView
-                key={pane.id}
-                pane={pane}
-                focused={pane.id === focusedPane}
-                onFocus={() => void focusPane(pane.id).catch(() => {})}
-              />
-            ))}
-          </div>
-        ))}
       </div>
       <div style={{ display: 'flex', gap: 8, padding: '6px 10px', background: '#161616', alignItems: 'center' }}>
         <span style={{ fontSize: 12 }}>Message to</span>
@@ -288,6 +375,37 @@ export default function App() {
         <button onClick={() => void sendMsg()}>Send</button>
         {msgError && <span style={{ color: '#f85149', fontSize: 12 }}>{msgError}</span>}
       </div>
+      {menu && (
+        <>
+          <div
+            style={{ position: 'fixed', inset: 0, zIndex: 40 }}
+            onClick={() => setMenu(null)}
+            onContextMenu={(e) => {
+              e.preventDefault()
+              setMenu(null)
+            }}
+          />
+          <div
+            style={{
+              position: 'fixed',
+              left: Math.min(menu.x, window.innerWidth - 170),
+              top: Math.min(menu.y, window.innerHeight - 140),
+              zIndex: 50,
+              background: '#222',
+              border: '1px solid #444',
+              borderRadius: 6,
+              padding: 4,
+              display: 'flex',
+              flexDirection: 'column',
+              minWidth: 150,
+            }}
+          >
+            <button onClick={() => void splitFromMenu('right')}>Split right</button>
+            <button onClick={() => void splitFromMenu('down')}>Split down</button>
+            <button onClick={() => void closeFromMenu()}>Close pane</button>
+          </div>
+        </>
+      )}
     </div>
   )
 }

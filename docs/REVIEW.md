@@ -203,3 +203,46 @@ UI가 모든 pane을 하나의 가로 flex 행에 그려서 방향을
 - `cd apps/desktop && npm run build` 통과.
 - 라이브 Tauri 창 검증은 여전히 이 VM에서 못 한다(webkit2gtk
   dev 라이브러리 부재). 사용자가 로컬에서 확인할 것.
+
+## 후속 수정 2차 (2026-12-11 밤, 로컬 실행 피드백)
+
+### 1. Split down이 아래쪽 화면 전체를 차지
+원인: `paneRows()`가 pane들을 하나의 가로 행에 묶고, `down`이면
+새 행을 시작하게 했다. 그래서 down으로 가른 pane이 아래쪽
+전체 행이 됐다. 올바른 분할은 갈라진 pane의 영역 안에서만
+일어나야 한다.
+수정: `Pane.split_from`(부모 pane id, 코어)를 추가하고,
+`new_split`이 분할 직전 포커스된 pane을 기록하게 했다.
+데스크톱은 `apps/desktop/src/layout.ts`의 `buildLayout()`으로
+pane 목록을 이진 분할 트리로 바꿔서 재귀 렌더링한다. 부모를
+못 찾으면(닫힌 pane의 자식) 루트로 둬서 평평하게 이어 붙인다.
+검증: node로 트리 테스트 6건(단일 pane, split right, 중첩
+down, 자기 영역 내 down, 부모 없음 폴백, 팀 4개 행) 전부 통과.
+
+### 2. 터미널에서 `exit`을 쳐도 종료가 안 됨
+원인: 죽은 셸을 `error` 상태로만 표시하고 pane을 남겨뒀다.
+수정: `refresh_dead_surfaces()`가 죽은 셸의 surface를 닫고,
+pane이 비면 pane도 닫는다(tmux와 같은 동작). 닫은 게 있으면
+세션 파일을 저장해 재시작 때 죽은 pane이 되살아나지 않게 한다.
+pane이 0개가 되면 빈 화면에 "No panes yet" + New terminal
+버튼을 보여준다. 검증: 서버 E2E로 `exit` 후 `list-panes`가
+`(no panes)`가 되는 것을 확인했다.
+
+### 3. 우클릭 close 메뉴 없음
+추가: pane 우클릭 시 컨텍스트 메뉴(Split right / Split down /
+Close pane). 메뉴의 분할은 메뉴가 뜬 pane을 먼저 포커스한
+뒤에 한다(분할은 항상 포커스된 pane 기준). 헤더에 × 버튼도
+추가했다. 백엔드에는 `ClosePane` 요청, CLI `close-pane`,
+Tauri `close_pane` command를 추가했다. 검증: 서버 E2E로
+`close-pane --pane pane:2` 동작을 확인했다.
+
+### 검증
+- `cargo fmt --check` 통과
+- `cargo clippy --workspace --offline -- -D warnings` 경고·에러 0건
+- `cargo test --workspace --offline` **27개 전부 통과**
+  (CLI 3 + core 4 + pty 6 + server 14). 신규/변경 테스트:
+  `split_from` 기록(코어), `close_pane_drops_sessions`,
+  `dead_shell_closes_pane`, `dead_shell_closes_only_its_surface`.
+- `cd apps/desktop && npm run build` 통과.
+- 라이브 Tauri 창 검증은 여전히 이 VM에서 못 한다. 사용자가
+  로컬에서 확인할 것.

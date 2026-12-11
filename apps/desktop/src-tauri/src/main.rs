@@ -99,6 +99,11 @@ fn close_surface(state: State<AppState>, surface: String) -> Response {
 }
 
 #[tauri::command]
+fn close_pane(state: State<AppState>, pane: String) -> Response {
+    call(&state, Request::ClosePane { pane })
+}
+
+#[tauri::command]
 fn send_surface(state: State<AppState>, surface: String, text: String) -> Response {
     call(&state, Request::SendSurface { surface, text })
 }
@@ -156,6 +161,7 @@ fn main() {
             new_split,
             focus_pane,
             close_surface,
+            close_pane,
             send_surface,
             send_key_surface,
             capture_pane,

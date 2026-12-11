@@ -58,6 +58,13 @@ pub struct Pane {
     /// 이 pane이 만들어질 때의 분할 방향 (`new-split right/down`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub split_direction: Option<SplitDirection>,
+    /// 이 pane을 만들 때 갈라진 부모 pane id (`new-split`으로 만든 경우).
+    /// `None`이면 workspace의 첫 pane이다. 데스크톱 UI가 pane들을
+    /// 이진 분할 트리로 그릴 때 쓴다: 자식은 부모 pane의 영역
+    /// 안에서만 갈라져야지, 화면 전체 행을 차지하면 안 된다.
+    /// 옛 세션 파일에는 없는 필드라 `None`이 기본값이다.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split_from: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -202,6 +209,7 @@ impl ZmuxState {
             surfaces: vec![surface],
             focused_surface: Some(surface_id),
             split_direction: None,
+            split_from: None,
         });
         ws.focused_pane = Some(pane_id.clone());
         Ok(pane_id)
@@ -209,14 +217,21 @@ impl ZmuxState {
 
     /// 현재 workspace에 `direction` 방향으로 분할해 새 pane을 만든다.
     /// 방향은 새 pane에 저장되고, 포커스는 새 pane으로 이동한다.
+    /// 갈라지는 pane(분할 직전 포커스된 pane)도 `split_from`에
+    /// 기록한다 — UI가 새 pane을 그 pane의 영역 안에서만
+    /// 가르게 하기 위해서다.
     pub fn new_split(&mut self, direction: SplitDirection) -> Result<String, String> {
         let ws_id = self
             .current_workspace
             .clone()
             .ok_or_else(|| "no current workspace".to_string())?;
+        let parent = self
+            .current_workspace()
+            .and_then(|ws| ws.focused_pane.clone());
         let pane_id = self.create_pane(&ws_id)?;
         if let Some(pane) = self.find_pane_mut(&pane_id) {
             pane.split_direction = Some(direction);
+            pane.split_from = parent;
         }
         Ok(pane_id)
     }
@@ -466,6 +481,11 @@ mod tests {
             st.find_pane(&right).unwrap().split_direction,
             Some(SplitDirection::Right)
         );
+        // 새 pane은 갈라진 부모 pane을 split_from에 기록한다.
+        assert_eq!(
+            st.find_pane(&right).unwrap().split_from.as_deref(),
+            Some(first.as_str())
+        );
         assert_eq!(
             st.current_workspace().unwrap().focused_pane.as_deref(),
             Some(right.as_str())
@@ -473,6 +493,23 @@ mod tests {
         let down = st.new_split(SplitDirection::Down).unwrap();
         assert_eq!(
             st.find_pane(&down).unwrap().split_direction,
+            Some(SplitDirection::Down)
+        );
+        // down은 right를 갈라서 만들었다 (new_split 직전 포커스가 right).
+        assert_eq!(
+            st.find_pane(&down).unwrap().split_from.as_deref(),
+            Some(right.as_str())
+        );
+
+        // first를 다시 갈라서 중첩 분할: first의 영역 안에서만 갈라진다.
+        st.focus_pane(&first).unwrap();
+        let nested = st.new_split(SplitDirection::Down).unwrap();
+        assert_eq!(
+            st.find_pane(&nested).unwrap().split_from.as_deref(),
+            Some(first.as_str())
+        );
+        assert_eq!(
+            st.find_pane(&nested).unwrap().split_direction,
             Some(SplitDirection::Down)
         );
 
@@ -485,7 +522,7 @@ mod tests {
 
         st.close_pane(&down).unwrap();
         assert!(st.find_pane(&down).is_none());
-        assert_eq!(st.list_panes(None).len(), 2);
+        assert_eq!(st.list_panes(None).len(), 3);
         assert!(st.close_pane("pane:99").is_err());
     }
 

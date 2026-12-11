@@ -200,27 +200,34 @@ impl ServerState {
         }
     }
 
-    /// Step 5.2 — 죽은 셸을 가진 surface의 상태를 `error`로 바꾼다.
-    /// `is_alive()`가 false인 세션의 surface만 대상으로 하며,
-    /// 이미 `error`인 surface는 건드리지 않는다.
+    /// Step 5.2 — 죽은 셸을 가진 surface의 pane을 닫는다.
+    /// 셸이 죽으면(tmux처럼) pane이 닫히는 게 기대 동작이다.
+    /// `exit`을 쳤는데 pane이 그대로 남아 있으면 사용자는
+    /// 종료가 안 된 것으로 느낀다. surface를 닫고, pane이
+    /// 비면 pane도 닫는다. 닫은 게 있으면 세션 파일을 저장해
+    /// 재시작 때 죽은 pane이 되살아나지 않게 한다.
+    /// (예전에는 상태를 `error`로만 바꿨다. 그 동작은 폐기한다.)
     pub fn refresh_dead_surfaces(&mut self) {
         let dead: Vec<String> = self
             .sessions
             .iter()
             .filter(|(_, s)| !s.is_alive())
             .map(|(id, _)| id.clone())
-            .filter(|id| {
-                self.state
-                    .find_surface(id)
-                    .map(|s| s.status != PaneStatus::Error)
-                    .unwrap_or(false)
-            })
             .collect();
-        for id in dead {
-            let _ = self
-                .state
-                .set_status(&id, PaneStatus::Error, "shell exited");
+        if dead.is_empty() {
+            return;
         }
+        for id in &dead {
+            let pane_id = self.state.find_surface(id).map(|s| s.pane_id.clone());
+            self.sessions.remove(id);
+            let _ = self.state.close_surface(id);
+            if let Some(pane_id) = pane_id {
+                if self.state.list_surfaces(&pane_id).is_empty() {
+                    let _ = self.state.close_pane(&pane_id);
+                }
+            }
+        }
+        let _ = self.save_session();
     }
 
     /// Step 5.3 — 팀 프리셋으로 workspace + pane들을 한 번에 만든다.
@@ -306,6 +313,7 @@ impl ServerState {
             Request::NewSplit { .. }
                 | Request::FocusPane { .. }
                 | Request::CloseSurface { .. }
+                | Request::ClosePane { .. }
                 | Request::SendMessage { .. }
                 | Request::SetStatus { .. }
                 | Request::TeamUp { .. }
@@ -397,6 +405,19 @@ impl ServerState {
                 Ok(()) => ok(json!({ "pane": pane })),
                 Err(e) => err(e),
             },
+            Request::ClosePane { pane } => {
+                let surfaces: Vec<String> = match self.state.find_pane(&pane) {
+                    Some(p) => p.surfaces.iter().map(|s| s.id.clone()).collect(),
+                    None => return err(format!("pane not found: {pane}")),
+                };
+                for sid in &surfaces {
+                    self.sessions.remove(sid);
+                }
+                match self.state.close_pane(&pane) {
+                    Ok(_) => ok(json!({ "pane": pane })),
+                    Err(e) => err(e),
+                }
+            }
             Request::CloseSurface { surface } => {
                 let pane_id = self.state.find_surface(&surface).map(|s| s.pane_id.clone());
                 match self.state.close_surface(&surface) {
@@ -956,31 +977,90 @@ mod tests {
     }
 
     #[test]
-    fn dead_shell_marked_error() {
+    fn close_pane_drops_sessions() {
+        let mut server = ServerState::new();
+        server
+            .handle_request(Request::NewSplit {
+                direction: SplitDirection::Right,
+            })
+            .data
+            .unwrap();
+        assert!(server.sessions.contains_key("surface:2"));
+        let res = server.handle_request(Request::ClosePane {
+            pane: "pane:2".to_string(),
+        });
+        assert!(res.ok, "close-pane failed: {:?}", res.error);
+        assert!(server.state.find_pane("pane:2").is_none());
+        assert!(!server.sessions.contains_key("surface:2"));
+        // 다른 pane은 그대로다.
+        assert!(server.state.find_pane("pane:1").is_some());
+        assert!(server.sessions.contains_key("surface:1"));
+
+        let res = server.handle_request(Request::ClosePane {
+            pane: "pane:99".to_string(),
+        });
+        assert!(!res.ok);
+        assert_eq!(res.error.as_deref(), Some("pane not found: pane:99"));
+    }
+
+    #[test]
+    fn dead_shell_closes_pane() {
         let mut server = ServerState::new();
         let res = server.handle_request(Request::SendSurface {
             surface: "surface:1".to_string(),
             text: "exit\n".to_string(),
         });
         assert!(res.ok, "send exit failed: {:?}", res.error);
-        // 셸이 죽으면 다음 capture에서 상태가 error로 바뀐다.
+        // 셸이 죽으면 pane이 닫힌다 (tmux처럼). 상태를 error로만
+        // 바꾸고 pane을 남겨두는 예전 동작은 폐기했다.
         let start = Instant::now();
-        let mut became_error = false;
+        let mut closed = false;
         while start.elapsed() < Duration::from_secs(10) {
             server.handle_request(Request::CapturePane {
                 surface: "surface:1".to_string(),
                 scrollback: false,
             });
-            if server.state.find_surface("surface:1").unwrap().status == PaneStatus::Error {
-                became_error = true;
+            if server.state.find_surface("surface:1").is_none() {
+                closed = true;
                 break;
             }
             std::thread::sleep(Duration::from_millis(100));
         }
-        assert!(became_error, "dead shell was not marked error");
-        assert_eq!(
-            server.state.find_surface("surface:1").unwrap().last_log,
-            "shell exited"
-        );
+        assert!(closed, "dead shell did not close the pane");
+        assert!(server.state.find_pane("pane:1").is_none());
+        assert!(!server.sessions.contains_key("surface:1"));
+    }
+
+    #[test]
+    fn dead_shell_closes_only_its_surface() {
+        let mut server = ServerState::new();
+        server
+            .handle_request(Request::NewSplit {
+                direction: SplitDirection::Right,
+            })
+            .data
+            .unwrap();
+        // surface:1의 셸만 죽인다.
+        server
+            .handle_request(Request::SendSurface {
+                surface: "surface:1".to_string(),
+                text: "exit\n".to_string(),
+            })
+            .data
+            .unwrap();
+        let start = Instant::now();
+        let mut closed = false;
+        while start.elapsed() < Duration::from_secs(10) {
+            server.handle_request(Request::ListPanes { workspace: None });
+            if server.state.find_surface("surface:1").is_none() {
+                closed = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(closed, "dead surface:1 was not closed");
+        // pane:2는 살아 있다.
+        assert!(server.state.find_pane("pane:2").is_some());
+        assert!(server.sessions.contains_key("surface:2"));
     }
 }

@@ -1,0 +1,156 @@
+# zmux 코드 리뷰 (MVP 완료 시점, 2026-12-11)
+
+> 범위: `apps/`, `crates/` 전체, `docs/spec.md`·`docs/PLAN.md`와의 일치 여부.
+> 이 문서는 리뷰 당시에 실제로 실행한 명령과 그 결과를 기록한다.
+> 실행하지 않은 검증은 "미검증"으로 적는다.
+
+## 1. 실행한 검증 명령과 결과
+
+| 명령 | 결과 |
+| --- | --- |
+| `cargo fmt --check` | 통과 (수정 후 재확인 완료) |
+| `cargo clippy --workspace --offline -- -D warnings` | 통과 — 경고·에러 0건 |
+| `cargo test --workspace --offline` | **22개 전부 통과** — CLI 3 + core 4 + pty 4 + server 11, 실패 0 |
+| `cargo check --workspace --offline` | 통과 (src-tauri 제외 — 아래 2절 참고) |
+| `cd apps/desktop && npm run build` (`tsc && vite build`) | 통과 — `dist/index.html` + `dist/assets/index-*.js` (522 kB) 생성. 청크 크기 경고(500 kB 초과)만 있음 |
+| `cargo run -p zmux-cli -- pty-demo` | `pty-demo: ok (found zmux-pty-ok)` |
+| Tauri `cargo check` (`apps/desktop/src-tauri`, tauri 2.13.0) | **실패 (환경 문제, 코드 문제 아님)** — `gdk-sys` 빌드 스크립트가 `gdk-3.0.pc`를 찾지 못함. 2절 참고 |
+| 서버 E2E (`zmux server` + CLI) | 통과 — 4절 참고 |
+
+## 2. Step 4 한계 — 라이브 Tauri 창은 이 VM에서 검증하지 못했다
+
+정확한 실패 원인을 기록한다. 추측이 아니라 재현한 결과다.
+
+1. `cargo fetch`로 tauri 2.13.0 크레이트는 받아진다 (crates.io는 cargo 경유로 도달 가능).
+   `Cargo.lock`에 `tauri 2.13.0`, `tauri-build 2.8.0`이 고정돼 있다.
+2. `apps/desktop/src-tauri`에서 `cargo check --offline`를 실행하면
+   `gdk-sys v0.19.0` 빌드 스크립트가 실패한다:
+   `Package gdk-3.0 was not found in the pkg-config search path` —
+   `gdk-3.0.pc`가 없다. 같은 이유로 `webkit2gtk-4.1.pc`도 없다.
+3. `apt-cache policy libgtk-3-dev`의 Candidate는 `(none)`이다.
+   apt 저장소 목록이 비어 있어 dev 패키지를 받을 수 없고,
+   시스템 패키지 설치는 이 프로젝트의 작업 범위 밖이다.
+4. 따라서 `apps/desktop/src-tauri`는 루트 워크스페이스에서 **제외**했다
+   (루트 `Cargo.toml`의 `exclude`, src-tauri 자체의 `[workspace]`).
+   포함시켰다면 `cargo check --workspace` 자체가 깨져
+   Step 5 이후의 모든 게이트가 무너진다.
+5. 대신 검증한 것:
+   - Tauri 소스(`src-tauri/src/main.rs`, `tauri.conf.json`)는 Tauri 2 API에
+     맞게 작성했고, 모든 command는 `ServerState::handle_request`로 위임하는
+     얇은 래퍼라서 로직은 `zmux-server` 테스트 11개가 커버한다.
+   - 프런트엔드는 `tsc` + `vite build`로 검증했다.
+   - 라이브 창이 뜨는지, pane 2개에 셸이 보이는지는 **미검증**이다.
+     macOS 개발 머신(또는 `libgtk-3-dev` + `libwebkit2gtk-4.1-dev`가
+     설치된 Linux)에서 `cd apps/desktop && pnpm tauri dev`로 확인해야 한다.
+
+## 3. 리뷰에서 찾아서 고친 것
+
+| # | 발견 | 조치 |
+| --- | --- | --- |
+| 1 | clippy `io_other_error` 6건 — `std::io::Error::new(ErrorKind::Other, …)` 사용 (`zmux-pty` 4건, `zmux-server` 2건) | `std::io::Error::other(…)`로 교체 |
+| 2 | clippy `new_without_default` — `ServerState::new()`에 `Default` 없음 | `impl Default for ServerState` 추가 |
+| 3 | clippy `redundant_closure` — `.map_err(\|e\| Error::other(e))` | `.map_err(std::io::Error::other)`로 교체 |
+| 4 | `zmux-pty/Cargo.toml`의 미사용 의존성 `serde`, `tokio` (cargo 경고) | 두 의존성 제거. `zmux-pty`는 `portable-pty`만 쓴다 |
+| 5 | `cargo fmt --check` 차이 (주로 `apps/cli/src/main.rs`) | `cargo fmt` 실행 후 재확인 통과 |
+| 6 | `ZmuxState::close_pane`의 `.unwrap()` 2건 — 비테스트 코드에서 유일한 panic 가능 지점 | `ok_or_else(...)?`로 바꿔 `Result` 반환. 이제 비테스트 코드의 `unwrap()`은 `to_string_pretty(Value)`(직렬화 실패 불가)와 Tauri `run().expect()`(시작 실패 시 fatal) 2건만 남았다 |
+| 7 | `list-pane-surfaces --pane pane:2`가 현재 workspace에만 있는 pane을 찾음 — `zmux up` 뒤에는 현재 workspace가 바뀌어 pane을 못 찾음 (E2E에서 실제 재현) | CLI가 현재 workspace → 전체 workspace 순으로 pane을 검색하게 수정. 수정 후 `pane:2` 조회 성공 확인 |
+| 8 | `tauri.ts`의 `isTauri()` 미사용 export (dead code) | 제거 |
+
+## 4. 리뷰한 항목 — 문제없음 (또는 의도된 동작)
+
+- **나쁜 입력에 panic 없음**: 서버 `handle_request`는 존재하지 않는
+  surface/pane/workspace에 `ok: false` + `"<종류> not found: <id>"`를
+  반환한다. 테스트 `send_to_missing_surface_returns_error`가 이를 고정한다.
+  CLI도 서버 에러를 받아 종료 코드 1로 나간다.
+- **포커스 훔치지 않음**: 포커스 이동은 `focus-pane` 명시 요청,
+  pane 클릭, `new-split` 직후(새 pane이 작업 대상이라서) 3가지 경우에만
+  일어난다. 폴링·캡처·상태 갱신은 포커스를 바꾸지 않는다.
+- **PTY 세션 누수 없음**: `CloseSurface`는 세션을 `remove`해 자식을 kill하고,
+  surface가 0개가 된 pane은 함께 닫는다(좀비 pane 방지).
+  `close_surface_drops_pty_session` 테스트가 고정한다.
+  단, `close_workspace`는 코어에만 있고 서버/CLI에 노출돼 있지 않아
+  workspace 단위 종료 시 세션 정리는 아직 없다 — 아래 5절 참고.
+- **소켓 낡은 파일 처리**: `serve()`는 연결을 먼저 시도해 이미 뜬
+  서버가 있으면 시작하지 않고, 낡은 소켓 파일은 지우고 바인딩한다.
+  단, 두 서버가 동시에 뜨는 경우의 경쟁은 MVP에서 다루지 않는다.
+- **unescape 정확성**: `send-surface`의 `\n \t \r \\ \"`를 실제 문자로
+  바꾸고, 알 수 없는 이스케이프(`\q`)와 마지막 `\`는 그대로 둔다.
+  CLI 테스트 3개(`unescape_*`, `positional_text_*`)로 고정했다.
+- **세션 저장**: 상태 변경 요청 성공 뒤에만 저장하고, 저장은 임시 파일에
+  쓰고 rename하는 원자적 방식이다. 저장 실패는 무시돼 서버를 막지 않는다.
+  복원 시 상태는 `Idle`로 되돌리고 inbox는 유지한다.
+- **죽은 셸 상태**: `capture`/`send`/`list_panes` 경로에서
+  `refresh_dead_surfaces()`가 `is_alive() == false`인 surface를
+  `error` + `"shell exited"`로 바꾼다. 테스트 `dead_shell_marked_error`가 고정한다.
+- **캡처 폴링 diff**: UI는 scrollback 전체가 아니라 아직 그리지 않은
+  접미사만 쓰고, scrollback이 이전 렌더링과 이어지지 않으면
+  clear 후 다시 그린다 (백엔드 재시작 대응).
+
+## 5. 받아들인 한계 (알고 있는 미비점, MVP 범위 밖)
+
+1. **Tauri 라이브 창 미검증** — 2절 참고. Step 4는 부분 완료다.
+2. **`swap-pane` 미구현** — spec.md의 핵심 명령 목록에는 있으나
+   프로토콜(`Request`)과 서버/CLI에 없다. pane 순서 변경은 MVP에서 빠졌다.
+3. **workspace 관리 명령 미노출** — 코어의 `switch_workspace`,
+   `rename_workspace`, `close_workspace`, `create_surface`는 구현돼
+   있으나 서버/CLI에 노출돼 있지 않다. 서버는 기본 workspace 1개 +
+   `team_up`으로 만든 workspace만 다룬다.
+4. **세션 저장은 동기 파일 쓰기** — 상태 변경 요청마다
+   `~/.zmux/session.json`을 쓴다. MVP 규모에서는 문제없으나
+   요청이 많아지면 쓰로틀링이 필요하다.
+5. **PTY 출력 버퍼 무제한** — `PortablePtySession`의 누적 버퍼는
+   상한이 없다. 장시간 실행되는 셸은 메모리가 계속 늘어난다.
+   스크롤백 상한(예: 최근 N줄/ N바이트)은 후속 작업이다.
+6. **Vite 청크 경고** — 번들이 522 kB로 500 kB 경고를 받는다
+   (xterm.js 때문). 동작에는 문제없다. 코드 스플리팅은 후속 작업이다.
+7. **`zmux up`의 부분 실패** — 팀 생성 중 spawn이 실패하면
+   그 pane만 되돌리고 에러를 반환한다. 이미 만든 앞 pane들은 남는다.
+   완전한 롤백은 후속 작업이다.
+8. **서버 테스트가 실제 세션 경로에 쓴다** — `handle_request`의
+   save-on-mutation이 `save_session()`(기본 경로 `~/.zmux/session.json`)을
+   호출하므로, `cargo test`를 실행하면 테스트용 상태가 실제 세션 파일로
+   저장될 수 있다. 파일 내용은 기본 workspace 1개짜리라 해롭지는 않지만,
+   테스트 격리 관점에서는 개선 대상이다 (세션 경로를 주입 가능하게
+   바꾸는 것이 정석이다).
+
+## 6. Step 5 수동 E2E 결과 (서버 + CLI, 실제 실행)
+
+```text
+$ zmux up
+team up in workspace:2:
+pane:2 (surface: surface:2) role=orchestrator
+pane:3 (surface: surface:3) role=worker
+pane:4 (surface: surface:4) role=worker
+pane:5 (surface: surface:5) role=worker
+
+$ zmux send-message --to surface:2 "빌드해줘"
+sent message to surface:2
+$ zmux inbox --surface surface:2
+빌드해줘
+
+$ zmux up --preset zmux-team.json
+team up in workspace:3: (pane:6..9, 동일 구조)
+
+# 서버 재시작 후 복원:
+$ zmux list-workspaces
+workspace:1  default
+workspace:2  team
+workspace:3  team (current)
+$ zmux inbox --surface surface:2
+빌드해줘
+$ zmux send-surface --surface surface:2 "echo restored-ok\n"
+$ zmux capture-pane --surface surface:2 --scrollback
+... restored-ok ...   (2회 포함 확인)
+
+# 세션 파일 손상 시:
+zmux server: cannot parse session file /home/hatch/.zmux/session.json: ...; starting fresh
+$ zmux identify --json
+{"workspace": "workspace:1", "pane": "pane:1", "surface": "surface:1"}
+```
+
+## 7. 결론
+
+- MVP 기능(Step 0–3, 5)은 테스트 22개 통과 + 서버 E2E로 검증됐다.
+- Step 4는 UI와 Tauri 소스까지는 완성됐으나, 이 VM의 시스템 라이브러리
+  부족으로 라이브 창 검증이 안 돼 **부분 완료**다.
+  `docs/PLAN.md`와 `docs/spec.md`에도 그렇게 기록했다.

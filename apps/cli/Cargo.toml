@@ -1,0 +1,14 @@
+[package]
+name = "zmux-cli"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "zmux"
+path = "src/main.rs"
+
+[dependencies]
+serde_json = { workspace = true }
+zmux-protocol = { workspace = true }
+zmux-pty = { workspace = true }
+zmux-server = { workspace = true }

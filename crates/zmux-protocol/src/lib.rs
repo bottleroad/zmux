@@ -1,0 +1,114 @@
+//! zmux-protocol: CLI / 데스크톱 / 서버가 공유하는 JSON-RPC 타입.
+//! 소켓으로 주고받는 요청·응답 형식을 여기서 한 번만 정의한다.
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "method", rename_all = "snake_case")]
+pub enum Request {
+    Identify,
+    ListWorkspaces,
+    ListPanes {
+        workspace: Option<String>,
+    },
+    NewSplit {
+        direction: SplitDirection,
+    },
+    SendSurface {
+        surface: String,
+        text: String,
+    },
+    SendKeySurface {
+        surface: String,
+        key: String,
+    },
+    CapturePane {
+        surface: String,
+        scrollback: bool,
+    },
+    SendMessage {
+        to: String,
+        text: String,
+    },
+    SetStatus {
+        surface: String,
+        status: String,
+        log: Option<String>,
+    },
+    FocusPane {
+        pane: String,
+    },
+    CloseSurface {
+        surface: String,
+    },
+    /// Step 5.1 — inbox 조회. 선택: ListInbox 요청을 추가하는 방식을 택했다.
+    /// (대안인 CapturePane 응답에 inbox를 포함시키는 방식은 쓰지 않는다.
+    /// inbox는 출력과 무관한 오케스트레이션 상태라 별도 요청이 깔끔하다.)
+    ListInbox {
+        surface: String,
+    },
+    /// Step 5.3 — 팀 프리셋으로 workspace + pane들을 한 번에 만든다.
+    TeamUp {
+        preset: Option<TeamPreset>,
+    },
+}
+
+/// Step 5.3 — `zmux up` 팀 프리셋. `zmux-team.json` 파일 형식과 동일하다.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TeamPreset {
+    pub name: String,
+    #[serde(default)]
+    pub panes: Vec<PresetPane>,
+}
+
+/// 프리셋의 pane 한 개. `role`은 `orchestrator` 또는 `worker`,
+/// `command`는 pane이 만들어진 직후 실행할 명령 (없으면 빈 문자열).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PresetPane {
+    pub role: String,
+    #[serde(default)]
+    pub command: String,
+}
+
+impl TeamPreset {
+    /// 기본 팀: 오케스트레이터 1개 + 워커 3개, 명령 없음.
+    pub fn default_team() -> Self {
+        Self {
+            name: "team".to_string(),
+            panes: vec![
+                PresetPane {
+                    role: "orchestrator".to_string(),
+                    command: String::new(),
+                },
+                PresetPane {
+                    role: "worker".to_string(),
+                    command: String::new(),
+                },
+                PresetPane {
+                    role: "worker".to_string(),
+                    command: String::new(),
+                },
+                PresetPane {
+                    role: "worker".to_string(),
+                    command: String::new(),
+                },
+            ],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SplitDirection {
+    Right,
+    Down,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Response {
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}

@@ -1,0 +1,29 @@
+[package]
+name = "zmux-desktop-tauri"
+version = "0.1.0"
+edition = "2021"
+
+# NOTE: this crate is deliberately NOT a member of the root workspace
+# (see root Cargo.toml `exclude`). It is its own workspace root
+# ([workspace] below) because the Tauri 2 runtime cannot be built on
+# this VM: `cargo check` fails in gdk-sys — `gdk-3.0.pc` is not
+# installed and cannot be installed here (apt has no candidate, and
+# system-wide package installs are out of scope). The tauri 2.13.0
+# crates themselves DO download (crates.io is reachable via cargo).
+# On a dev machine (macOS, or Linux with libgtk-3-dev +
+# libwebkit2gtk-4.1-dev installed), run `cargo check` / `cargo tauri dev`
+# from apps/desktop/src-tauri. The command handlers below are thin
+# wrappers over zmux-server's ServerState::handle_request, whose logic
+# is covered by the zmux-server unit tests (cargo test --workspace).
+
+[workspace]
+
+[build-dependencies]
+tauri-build = "=2.8.0"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = "=2.13.0"
+zmux-protocol = { path = "../../../crates/zmux-protocol" }
+zmux-server = { path = "../../../crates/zmux-server" }

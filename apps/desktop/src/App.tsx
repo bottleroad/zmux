@@ -74,6 +74,18 @@ function PaneView({
   const termRef = useRef<Terminal | null>(null)
   const renderedRef = useRef('')
   const surfaceIdRef = useRef<string | null>(null)
+  // 반복 입력 차단: 사람이 칠 수 없는 속도로 같은 입력이 계속
+  // 들어오면 (실행 직후 아무 입력 없이 Enter가 반복되는 현상)
+  // 그 입력을 PTY로 더 이상 보내지 않고 배너로 알린다. 정상
+  // 타이핑은 payload가 계속 바뀌고, 붙여넣기는 한 번에 큰 chunk로
+  // 오므로 걸리지 않는다. 다른 키가 들어오면 차단이 풀린다.
+  const inputGuardRef = useRef({
+    last: '',
+    count: 0,
+    firstAt: 0,
+    blocked: false,
+  })
+  const [inputLoop, setInputLoop] = useState<string | null>(null)
   const surface = pane.surfaces.find((s) => s.id === pane.focused_surface) ?? pane.surfaces[0]
   surfaceIdRef.current = surface ? surface.id : null
 
@@ -98,6 +110,30 @@ function PaneView({
         isTerminalResponse(data)
       ) {
         return
+      }
+      // 반복 입력 루프 차단. 같은 payload가 1.5초 이상 계속
+      // 똑같이 들어오면 사람이 친 게 아니다 (키 반복은 2초를
+      // 넘겨 누르고 있는 경우가 거의 없다). 그 입력을 멈추고
+      // 배너에 정확히 뭔지를 보여준다 — 원인을 특정하는 단서다.
+      const g = inputGuardRef.current
+      const now = Date.now()
+      if (data === g.last) {
+        g.count += 1
+        if (g.count >= 25 && now - g.firstAt >= 1500 && !g.blocked) {
+          g.blocked = true
+          const shown = JSON.stringify(data)
+          console.log('[zmux] repeated input blocked:', shown, 'x', g.count)
+          setInputLoop(`반복 입력이 감지돼 전송을 멈췄습니다: ${shown} (${g.count}회)`)
+        }
+        if (g.blocked) return
+      } else {
+        g.last = data
+        g.count = 1
+        g.firstAt = now
+        if (g.blocked) {
+          g.blocked = false
+          setInputLoop(null)
+        }
       }
       void call('send_surface', { surface: sid, text: data }).catch((e: unknown) => {
         // 입력이 조용히 버려지면 "타이핑이 안 된다"로만 보인다.
@@ -177,6 +213,10 @@ function PaneView({
             renderedRef.current = output
           }
         } else if (data.reset) {
+          // 이미 그린 내용과 같으면 다시 그리지 않는다. 전체
+          // 버퍼를 다시 쓰면 그 안의 질의(ESC[6n 등)에 xterm이
+          // 또 답해서 셸에 늦은 답이 입력으로 들어가고, 프롬프트가
+          // 다시 그려지며 루프가 될 수 있다.
           term.clear()
           term.write(output)
           renderedRef.current = output
@@ -271,6 +311,11 @@ function PaneView({
       {captureError && (
         <div style={{ background: '#3a1111', color: '#f85149', fontSize: 12, padding: '4px 8px' }}>
           출력 오류: {captureError}
+        </div>
+      )}
+      {inputLoop && (
+        <div style={{ background: '#3a2a11', color: '#e5a00d', fontSize: 12, padding: '4px 8px' }}>
+          {inputLoop}
         </div>
       )}
       <div ref={containerRef} style={{ flex: 1, minHeight: 0 }} />

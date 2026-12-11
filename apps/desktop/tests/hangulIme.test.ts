@@ -2,7 +2,7 @@
 // 실행: node --test apps/desktop/tests/hangulIme.test.ts (Node 22.18 이상, 타입 제거 기본 지원)
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { HangulComposer, isComposableHangul } from '../src/hangulIme.ts'
+import { HangulComposer, attachHangulIme, isComposableHangul } from '../src/hangulIme.ts'
 
 type Step =
   | ['insert', string]
@@ -90,7 +90,7 @@ test('이미 보낸 글자를 IME가 바꾸면 Backspace로 고친다', () => {
   c.commit()
   c.replace('가', '각')
   c.commit()
-  assert.deepEqual(sent, ['가', '\x7f', '각'])
+  assert.deepEqual(sent, ['가', '\x7f각'])
 })
 
 test('한글이 아닌 insertText는 보류하지 않고 바로 보낸다', () => {
@@ -104,4 +104,197 @@ test('isComposableHangul', () => {
   assert.equal(isComposableHangul('한'), true)
   assert.equal(isComposableHangul('a'), false)
   assert.equal(isComposableHangul(''), false)
+})
+
+test('보류 글자가 없을 때 온 대체(자동 고침 등)는 보류하지 않고 바로 보낸다', () => {
+  const sent: string[] = []
+  const c = new HangulComposer((t) => sent.push(t))
+  c.replace('', 'x') // 빈 것을 바꿈 = 삽입
+  c.replace('teh', 'the')
+  c.replace('a', 'a') // 같은 글자로 바꿈은 아무것도 안 한다
+  assert.deepEqual(sent, ['x', '\x7f\x7f\x7fthe'])
+  assert.equal(c.composing, '')
+})
+
+// ---- DOM 연결 재생 시험 ----
+// Node의 EventTarget으로 컨테이너와 textarea를 흉내 낸다. 실제 DOM처럼
+// 컨테이너 캡처 리스너(hangulIme)가 먼저 돌고, 전파가 막히지 않았으면
+// xterm 흉내 리스너가 키를 PTY로 보낸다.
+
+type Fake = {
+  log: string[]
+  textarea: EventTarget & { value: string; selectionStart: number; selectionEnd: number }
+  fire: (type: string, init: Record<string, unknown>) => void
+  detach: () => void
+  container: EventTarget
+  xtermData: (d: string) => void
+}
+
+function setup(): Fake {
+  ;(globalThis as Record<string, unknown>).document = {
+    createElement: () => ({
+      className: '',
+      textContent: '',
+      style: {},
+      classList: { add() {}, remove() {} },
+      remove() {},
+    }),
+  }
+  const log: string[] = []
+  const container = new EventTarget()
+  const textarea = Object.assign(new EventTarget(), { value: '', selectionStart: 0, selectionEnd: 0 })
+  const dataListeners: Array<(d: string) => void> = []
+  const term = {
+    textarea: textarea as unknown as HTMLTextAreaElement,
+    element: undefined,
+    cols: 80,
+    rows: 24,
+    buffer: { active: { cursorX: 0, cursorY: 0, baseY: 0, viewportY: 0 } },
+    onData: (l: (d: string) => void) => {
+      dataListeners.push(l)
+      return { dispose() {} }
+    },
+    onCursorMove: () => ({ dispose() {} }),
+  }
+  const detach = attachHangulIme(term, container as unknown as HTMLElement, (t) => log.push(t))
+  // xterm 흉내: IME가 처리하지 않은 keydown(229 아님)을 PTY로 보낸다.
+  const KEYS: Record<string, string> = {
+    Enter: '\r',
+    ' ': ' ',
+    Escape: '\x1b',
+    ArrowLeft: '\x1b[D',
+    Tab: '\t',
+    Backspace: '\x7f',
+    '.': '.',
+  }
+  container.addEventListener('keydown', (e) => {
+    const ev = e as unknown as { keyCode: number; key: string; cancelBubble: boolean }
+    if (ev.cancelBubble || ev.keyCode === 229) return
+    const data = KEYS[ev.key]
+    if (data) {
+      for (const l of dataListeners) l(data)
+      log.push(`KEY:${data}`)
+    }
+  })
+  const fire = (type: string, init: Record<string, unknown>) => {
+    const ev = new Event(type, { cancelable: true })
+    Object.defineProperty(ev, 'target', { value: textarea })
+    for (const [k, v] of Object.entries(init)) Object.defineProperty(ev, k, { value: v })
+    container.dispatchEvent(ev)
+  }
+  const xtermData = (d: string) => {
+    for (const l of dataListeners) l(d)
+  }
+  return { log, textarea: textarea as Fake['textarea'], fire, detach, container, xtermData }
+}
+
+/** IME 입력 이벤트 하나를 재생한다. textarea 끝 `replaceLen` 글자를 `data`로 바꾼다. */
+function ime(f: Fake, inputType: 'insertText' | 'insertReplacementText', data: string, replaceLen = 0) {
+  const ta = f.textarea
+  ta.selectionStart = ta.value.length - replaceLen
+  ta.selectionEnd = ta.value.length
+  f.fire('beforeinput', { inputType, data, isComposing: false })
+  ta.value = ta.value.slice(0, ta.selectionStart) + data
+  ta.selectionStart = ta.selectionEnd = ta.value.length
+  f.fire('input', { inputType, data, isComposing: false })
+  f.fire('keydown', { keyCode: 229, key: 'Process', isComposing: false })
+}
+
+/** "한" 조합 후 IME가 같은 글자로 바꿔 확정 신호를 낸 상태. */
+function composeHan(f: Fake) {
+  ime(f, 'insertText', 'ㅎ')
+  ime(f, 'insertReplacementText', '하', 1)
+  ime(f, 'insertReplacementText', '한', 1)
+  const ta = f.textarea
+  ta.selectionStart = ta.value.length - 1
+  ta.selectionEnd = ta.value.length
+  f.fire('beforeinput', { inputType: 'insertReplacementText', data: '한', isComposing: false })
+  f.fire('input', { inputType: 'insertReplacementText', data: '한', isComposing: false })
+}
+
+const key = (f: Fake, k: string, keyCode: number, extra: Record<string, unknown> = {}) =>
+  f.fire('keydown', { key: k, keyCode, isComposing: false, ctrlKey: false, altKey: false, metaKey: false, ...extra })
+
+for (const [name, k, code, expected] of [
+  ['Enter', 'Enter', 13, 'KEY:\r'],
+  ['Space', ' ', 32, 'KEY: '],
+  ['Esc', 'Escape', 27, 'KEY:\x1b'],
+  ['방향키', 'ArrowLeft', 37, 'KEY:\x1b[D'],
+  ['Tab', 'Tab', 9, 'KEY:\t'],
+  ['구두점', '.', 190, 'KEY:.'],
+] as const) {
+  test(`확정 경로 ${name}: 확정 음절이 그 키보다 먼저 정확히 한 번 간다`, () => {
+    const f = setup()
+    composeHan(f)
+    assert.deepEqual(f.log, [], '조합 중에는 아무것도 보내지 않는다')
+    key(f, k, code)
+    assert.deepEqual(f.log, ['한', expected])
+    f.detach()
+  })
+}
+
+test('확정 경로 수식키: Shift 단독 keydown은 확정하지 않는다', () => {
+  const f = setup()
+  ime(f, 'insertText', 'ㄱ')
+  key(f, 'Shift', 16, { shiftKey: true })
+  assert.deepEqual(f.log, [])
+  f.detach()
+})
+
+test('확정 경로 붙여넣기와 blur: 확정 음절을 한 번 보낸다', () => {
+  const f = setup()
+  composeHan(f)
+  f.fire('paste', {})
+  f.fire('paste', {})
+  assert.deepEqual(f.log, ['한'])
+  ime(f, 'insertText', 'ㄱ')
+  f.textarea.dispatchEvent(new Event('blur'))
+  f.textarea.dispatchEvent(new Event('blur'))
+  assert.deepEqual(f.log, ['한', 'ㄱ'])
+  f.detach()
+})
+
+test('확정 경로 한/영 전환: 키가 오지 않으면 확정 신호 뒤 한 번 간다', async () => {
+  const f = setup()
+  composeHan(f)
+  assert.deepEqual(f.log, [])
+  await new Promise((r) => setTimeout(r, 80))
+  assert.deepEqual(f.log, ['한'])
+  key(f, 'Enter', 13)
+  assert.deepEqual(f.log, ['한', 'KEY:\r'])
+  f.detach()
+})
+
+test('자모 하나에서 Backspace: IME 확정 신호 뒤 keydown 8이 오면 자모만 지우고 아무것도 보내지 않는다', async () => {
+  const f = setup()
+  ime(f, 'insertText', 'ㅎ')
+  const ta = f.textarea
+  ta.selectionStart = 0
+  ta.selectionEnd = 1
+  f.fire('beforeinput', { inputType: 'insertReplacementText', data: 'ㅎ', isComposing: false })
+  f.fire('input', { inputType: 'insertReplacementText', data: 'ㅎ', isComposing: false })
+  key(f, 'Backspace', 8)
+  await new Promise((r) => setTimeout(r, 80))
+  assert.deepEqual(f.log, [])
+  key(f, 'Backspace', 8)
+  assert.deepEqual(f.log, ['KEY:\x7f'])
+  f.detach()
+})
+
+test('xterm이 keypress에서 보낸 키는 keypress 기본 동작을 막아 input 이벤트가 생기지 않게 한다', () => {
+  const f = setup()
+  // xterm 흉내: 'a' keypress에서 onData로 보낸다. 'b'는 보내지 않는다.
+  f.container.addEventListener('keypress', (e) => {
+    if ((e as unknown as { key: string }).key === 'a') f.xtermData('a')
+  })
+  const press = (k: string) => {
+    const ev = new Event('keypress', { cancelable: true })
+    Object.defineProperty(ev, 'target', { value: f.textarea })
+    Object.defineProperty(ev, 'key', { value: k })
+    f.container.dispatchEvent(ev)
+    return ev.defaultPrevented
+  }
+  assert.equal(press('a'), true)
+  assert.equal(press('b'), false)
+  f.detach()
 })

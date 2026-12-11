@@ -8,9 +8,10 @@
 // - 음절이 끝나면 IME가 같은 글자로 한 번 더 바꾼다("한"→"한"). 그 뒤에
 //   다음 음절의 `insertText`나 IME가 처리하지 않는 키(Enter, 공백, 숫자,
 //   Backspace 등, keyCode가 229가 아닌 keydown)가 온다. 이 keydown은
-//   input과 다른 태스크로 온다. 그래서 확정은 "같은 글자로 바꿈"이 아니라
-//   뒤따르는 이벤트(다음 insertText, IME 밖의 keydown, 붙여넣기, blur)로
-//   판단한다. 확정 뒤에 입력이 없으면 글자는 미리보기로만 남는다.
+//   input과 다른 태스크로 온다. 그래서 확정은 뒤따르는 이벤트(다음
+//   insertText, IME 밖의 keydown, 붙여넣기, blur)로 판단하고, 그런
+//   이벤트가 50ms 안에 없으면 "같은 글자로 바꿈" 신호로 확정한다
+//   (한/영 전환처럼 키가 앱에 오지 않는 경우).
 // - IME가 처리한 키의 keydown(229)은 input 이벤트보다 늦게 온다.
 // - 조합 중 Backspace는 IME가 처리한다("하"→"ㅎ"). 자모 하나만 남은
 //   상태에서 Backspace를 누르면 IME가 그 자모를 확정하고 Backspace
@@ -73,11 +74,17 @@ export class HangulComposer {
 
   /**
    * IME `insertReplacementText`: textarea의 `removed`를 `data`로 바꿨다.
-   * 바뀐 글자가 보류 중인 글자 안에 있으면 보류 글자만 고친다. 이미
-   * 보낸 글자까지 바꿨으면 그만큼 Backspace(0x7f)를 보낸다.
+   * 보류 중인 글자가 있으면 그 글자를 고친다. 이미 보낸 글자까지
+   * 바꿨으면 그만큼 Backspace(0x7f)를 보낸다. 보류 중인 글자가 없으면
+   * 조합 중인 IME 입력이 아니다(자동 고침 등). 보류하지 않고 바로 보낸다.
    */
   replace(removed: string, data: string): void {
     const pending = this.pending
+    if (!pending) {
+      if (removed === data) return
+      this.emit('\x7f'.repeat(codePoints(removed)) + data)
+      return
+    }
     if (pending.endsWith(removed)) {
       this.pending = pending.slice(0, pending.length - removed.length) + data
     } else if (removed.endsWith(pending)) {
@@ -203,6 +210,28 @@ export function attachHangulIme(
     }, 0)
   }
 
+  // IME가 같은 글자로 바꾸면(`한`→`한`) 음절을 확정했다는 뜻이다.
+  // 보통은 확정시킨 키의 keydown이 곧(다른 태스크로, 1ms 안팎) 온다.
+  // 그 keydown이 먼저 처리되게 잠깐 기다린다: Backspace면 보내지 않은
+  // 자모를 지우고, 다른 키면 그 키보다 먼저 확정 글자를 보낸다. 키가
+  // 오지 않으면(한/영 전환, 마우스 클릭처럼 시스템이 키를 가져간 경우)
+  // 이 타이머가 확정 글자를 보낸다.
+  const COMMIT_SIGNAL_DELAY_MS = 50
+  let commitTimer: ReturnType<typeof setTimeout> | null = null
+  const cancelCommitTimer = () => {
+    if (commitTimer !== null) {
+      clearTimeout(commitTimer)
+      commitTimer = null
+    }
+  }
+  const scheduleCommit = () => {
+    cancelCommitTimer()
+    commitTimer = setTimeout(() => {
+      commitTimer = null
+      composer.commit()
+    }, COMMIT_SIGNAL_DELAY_MS)
+  }
+
   let replaced: string | null = null
   const onBeforeInput = (e: Event) => {
     const ev = e as InputEvent
@@ -233,19 +262,23 @@ export function attachHangulIme(
     const data = ev.data ?? ''
     if (ev.inputType === 'insertText') {
       if (compositionData !== null && data === compositionData) return
+      cancelCommitTimer()
       composer.insert(data)
       return
     }
     // beforeinput을 못 받았으면 IME가 조합 중 음절 하나를 바꿨다고 본다.
     const removed = replaced ?? [...composer.composing].slice(-1).join('')
     replaced = null
+    cancelCommitTimer()
     composer.replace(removed, data)
+    if (removed === data && composer.composing) scheduleCommit()
   }
 
   const onKeydown = (e: Event) => {
     const ev = e as KeyboardEvent
     if (ev.target !== textarea || ev.isComposing || ev.keyCode === 229) return
     if (MODIFIER_KEYCODES.has(ev.keyCode)) return
+    cancelCommitTimer()
     if (
       ev.keyCode === 8 &&
       !ev.ctrlKey &&
@@ -262,7 +295,10 @@ export function attachHangulIme(
     composer.commit()
   }
 
-  const onCommitEvent = () => composer.commit()
+  const onCommitEvent = () => {
+    cancelCommitTimer()
+    composer.commit()
+  }
 
   container.addEventListener('keydown', onKeydown, true)
   container.addEventListener('keypress', onKeypress, true)
@@ -273,6 +309,7 @@ export function attachHangulIme(
   container.addEventListener('paste', onCommitEvent, true)
   textarea.addEventListener('blur', onCommitEvent)
   return () => {
+    cancelCommitTimer()
     container.removeEventListener('keydown', onKeydown, true)
     container.removeEventListener('keypress', onKeypress, true)
     container.removeEventListener('beforeinput', onBeforeInput, true)

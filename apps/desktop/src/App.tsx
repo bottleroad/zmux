@@ -523,7 +523,7 @@ export default function App() {
         <button onClick={() => void newSplit('down')}>Split down</button>
         {backendError && (
           <span style={{ color: '#f85149', fontSize: 12 }}>
-            Tauri backend not connected — run with `npm run tauri dev`. ({backendError})
+            Tauri backend not connected — run `cd apps/desktop && npm run tauri dev`. ({backendError})
           </span>
         )}
       </div>

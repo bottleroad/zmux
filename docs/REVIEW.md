@@ -3,6 +3,10 @@
 > 범위: `apps/`, `crates/` 전체, `docs/spec.md`·`docs/PLAN.md`와의 일치 여부.
 > 이 문서는 리뷰 당시에 실제로 실행한 명령과 그 결과를 기록한다.
 > 실행하지 않은 검증은 "미검증"으로 적는다.
+>
+> 패키지 관리자: 2026-12-12부터 npm 하나만 쓴다(`apps/desktop/package-lock.json`).
+> 아래 기록에 남은 `pnpm ...` 명령은 당시 실행 기록이다. 지금 실행할 때는
+> `cd apps/desktop` 뒤 `npm ci`, `npm run build`, `npm run tauri dev`를 쓴다.
 
 ## 1. 실행한 검증 명령과 결과
 
@@ -41,7 +45,7 @@
    - 프런트엔드는 `tsc` + `vite build`로 검증했다.
    - 라이브 창이 뜨는지, pane 2개에 셸이 보이는지는 **미검증**이다.
      macOS 개발 머신(또는 `libgtk-3-dev` + `libwebkit2gtk-4.1-dev`가
-     설치된 Linux)에서 `cd apps/desktop && pnpm tauri dev`로 확인해야 한다.
+     설치된 Linux)에서 `cd apps/desktop && npm run tauri dev`로 확인해야 한다.
 
 ## 3. 리뷰에서 찾아서 고친 것
 
@@ -281,7 +285,7 @@ Tauri `close_pane` command를 추가했다. 검증: 서버 E2E로
 100ms로 줄였다. 프런트는 `TextEncoder`로 그린 바이트 수를 잰다
 (JS 문자열 길이는 UTF-16 단위라 다르기 때문). dev 모드(디버그
 Rust + Vite 개발 서버)도 릴리스보다 느리긴 하지만, 체감의
-대부분은 폴링 때문이었다. 릴리스 빌드(`pnpm tauri build`)로
+대부분은 폴링 때문이었다. 릴리스 빌드(`cd apps/desktop && npm run tauri build`)로
 비교해볼 수 있다.
 - 검증: `capture_raw_incremental` 테스트(증분 반환, 빈 폴링,
   reset 시 전체 버퍼). `cargo test --workspace --offline`
@@ -347,7 +351,7 @@ xterm.js는 자기 textarea가 포커스돼야 키 입력을 받는다.
 `capture_raw_without_known_bytes_returns_full_buffer`(서버).
 `cargo test --workspace --offline` **33개 전부 통과**
 (CLI 3 + core 4 + protocol 1 + pty 9 + server 16).
-- `pnpm tauri dev`는 pull 뒤에 완전히 껐다가 다시 켜야 한다.
+- `npm run tauri dev`는 pull 뒤에 완전히 껐다가 다시 켜야 한다.
   프런트(HMR)와 Rust 백엔드(재빌드)가 따로 갱신돼서 어긋나면
   이런 일이 생긴다. 이번 수정으로 어긋나도 화면이 비지는
   않지만, 완전히 껐다 켜는 게 확실하다.
@@ -448,7 +452,7 @@ xterm.js는 자기 textarea가 포커스돼야 키 입력을 받는다.
 - `cargo fmt --check` 통과, `cargo clippy --workspace
   --offline -- -D warnings` 0건, `npm run build` 통과
   (청크 크기 경고는 기존과 동일).
-- 로컬 확인 항목: pull 뒤 `pnpm tauri dev`를 완전히 껐다가
+- 로컬 확인 항목: pull 뒤 `npm run tauri dev`를 완전히 껐다가
   다시 켜고, 실행 직후 줄바꿈 루프가 나는지 본다. 안 나면
   `exti`를 쳐보고, claude 같은 TUI가 정상 동작하는지 본다.
   루프가 계속되면 깨끗한 zsh에서 나는지 알려줄 것.
@@ -791,9 +795,9 @@ macOS 터미널 IME처럼 조합 중 글자는 확정 전까지 보내지 않는
   체크아웃의 추적 안 된 파일을 복사).
 - `git archive HEAD`로 푼 깨끗한 디렉터리에서 `apps/desktop/src-tauri`의
   `cargo check`가 통과했다(추적된 Cargo.toml·Cargo.lock 그대로).
-- `pnpm tauri dev`로 실행하려면 `@tauri-apps/cli`가 devDependency에 있어야
-  한다. 지금은 주인 로컬 `package.json` 변경에만 있다. 프런트 의존성 설치
-  (`pnpm install`)도 필요하다.
+- `npm run tauri dev`로 실행하려면 `@tauri-apps/cli`가 devDependency에 있어야
+  한다. 이 기록 당시에는 주인 로컬 `package.json` 변경에만 있었고, 01e5e7c에서
+  커밋했다. 프런트 의존성 설치(`cd apps/desktop && npm ci`)도 필요하다.
 
 ### 검증 요약
 - `cargo test --workspace` 3회 연속 43개 통과, `cargo fmt --check`,

@@ -242,11 +242,20 @@ vendor를 안 했다면, 오프라인 PC에서 `cargo test --offline --workspace
 
 ```bash
 cd apps/desktop
-npm ci   # 추적 중인 package-lock.json 그대로 설치
+npm ci   # 추적 중인 package-lock.json 그대로 설치. npm 캐시(~/.npm/_cacache)도 채워진다
 ```
 
-`node_modules/`를 통째로 복사하거나, npm 캐시(`~/.npm`)를 함께 옮긴다.
-오프라인에서 `npm ci --offline`을 쓴다.
+오프라인 PC로 옮기는 방법은 둘 중 하나다. 온라인 PC와 오프라인 PC의
+OS·CPU가 같아야 한다(`@tauri-apps/cli`는 플랫폼별 바이너리 패키지를 쓴다).
+
+- `apps/desktop/node_modules/`를 통째로 복사한다. 오프라인 PC에서는
+  `npm ci`를 다시 실행하지 않는다(`npm ci`는 기존 `node_modules/`를
+  지운다). 바로 `npm run build`, `npm run tauri dev`를 실행한다.
+- npm 캐시 폴더(`~/.npm/_cacache`)를 오프라인 PC의 같은 위치로 복사하고,
+  오프라인 PC에서 `npm ci --offline`을 실행한다. 캐시에 없는 패키지가
+  있으면 `ENOTCACHED`로 실패한다. 그때는 온라인 PC에서 `npm ci`를 다시
+  실행해 캐시를 채운 뒤 다시 복사한다.
+
 Tauri 본체(`src-tauri/`)는 아직 구현되지 않았다. Step 4에서
 `cargo tauri init` 상당의 파일들을 직접 만든다. 인터넷 없이 만들 때는
 이미 받아둔 Tauri 크레이트 버전에 맞춰 `Cargo.toml`을 작성한다.

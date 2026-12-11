@@ -495,3 +495,69 @@ xterm.js는 자기 textarea가 포커스돼야 키 입력을 받는다.
   쪽인지 갈린다.
 - `npm run build` 통과, `cargo test --workspace --offline`
   33개 전부 통과.
+
+## 후속 수정 8차 — 줄바꿈 반복의 실제 원인: Tauri 인자 이름 (2026-12-11 밤, 맥에서 재현)
+
+### 원인
+- 맥(M4, macOS, zsh)에서 `pnpm tauri dev`로 재현했다. PTY 입출력과
+  `capture_raw` 인자를 파일 로그로 남겼다.
+- 수정 전 로그: PTY 쓰기(WRITE)는 0건이었다. 셸 출력(READ)은 시작할
+  때 7건뿐이었다. 그런데 `capture_raw`는 매 tick `known_bytes=None`을
+  받았다. 화면에는 `➜ ~ %` 프롬프트가 100ms마다 한 줄씩 쌓였다.
+- Tauri 2는 command 인자 키를 JS에서 camelCase로 받는다. Rust 인자
+  `known_bytes`는 JS에서 `knownBytes`로 보내야 한다. 프런트는
+  `known_bytes`로 보냈다. 그래서 백엔드는 인자가 없는 것으로 보고
+  0을 썼다. 매 tick 전체 버퍼를 `reset: false`로 돌려줬다. 프런트는
+  그것을 새 출력으로 보고 `term.write()`로 이어 썼다. 결과: 같은
+  프롬프트(zsh PROMPT_SP의 `%` + 공백 + `\r`)가 끝없이 반복됐다.
+- 즉 입력 루프가 아니었다. 셸은 `\r`을 한 번도 받지 않았다. 출력
+  캡처 → 재기록이 반복됐다.
+- 5차의 "옛 프런트 버전 어긋남" 분석도 같은 원인이었다. 3차에서
+  `known_bytes`를 필수로 했을 때 프런트의 `known_bytes` 키가 Tauri에서
+  인식되지 않아 매 tick 에러가 났다. 5차에서 `Option<u64>`로 바꾸자
+  에러가 사라지고, 대신 이 반복이 생겼다. 소켓 재현은 Tauri 인자
+  변환을 거치지 않아서 이 차이가 보이지 않았다.
+- 6차·7차의 분석(질의 응답이 입력으로 돌아감, 같은 입력이 반복
+  전송됨)은 틀렸다. 반복된 전체 버퍼 안의 질의에 xterm이 다시 답한
+  것이 `;1R` 쓰레기의 출처였다.
+
+### 수정
+- `App.tsx`: `capture_raw` 호출 인자를 `knownBytes`로 바꿨다.
+- 7차 반복 입력 차단 가드를 지웠다. 원인이 아니었다. 또 방향키나
+  Backspace를 1.5초 넘게 누르고 있으면 입력을 막는 부작용이 있었다.
+- 6차 질의 응답 필터(일반 버퍼의 CPR/DA 응답 버림)를 지웠다. 반복
+  재기록이 없어지면 질의마다 응답은 한 번만 간다. claude 같은 TUI는
+  일반 버퍼에서도 질의(DA 등)를 보내고 응답을 기다린다. 필터는 그
+  응답을 버렸다.
+- 6차의 tick 취소 가드와 refresh interval 수정은 그대로 둔다.
+
+### 한글 IME 입력 (같은 재현에서 발견)
+- 맥 WKWebView의 한글 IME는 composition 이벤트를 내지 않는다. 첫
+  자모는 `insertText`로, 음절 갱신(ㅎ→하→한)은 `insertReplacementText`로
+  온다. input 이벤트가 keydown(229)보다 먼저 올 때도 있다. xterm.js
+  5.5는 `insertText`만 보낸다. 그래서 PTY에 "한글" 대신 "ㅎㄱ"이
+  들어갔다 (`zsh: command not found: ㅎㄱ`).
+- 수정: 조합 중이 아닌 `insertText`/`insertReplacementText`는 pane
+  컨테이너의 캡처 단계에서 직접 처리한다. textarea 값이 바뀐 만큼
+  Backspace(0x7f)와 새 글자를 보낸다 (ㅎ, ⌫하, ⌫한, ㄱ, ⌫그, ⌫글).
+  xterm이 keydown에서 이미 보낸 같은 글자는 다시 보내지 않는다.
+  229 keydown의 xterm textarea 비교 경로는 막는다. composition
+  이벤트를 쓰는 IME는 그대로 xterm이 처리한다.
+
+### 검증 (맥, `pnpm tauri dev`)
+- 수정 전: 프롬프트가 100ms마다 쌓임(화면 캡처), `known_bytes=None`.
+- 수정 후: `known_bytes=Some(245)` 등 정상 값. 셸 유휴 10초 동안 PTY
+  입출력 0건. `echo hello-zmux`, Enter, `echo 한글 입력`(키 간격
+  150ms·30ms), 조합 중 Backspace(`학`) 정상. claude TUI 실행, 신뢰
+  대화상자 방향키·Enter, 입력창 `hello 한글 입력`, Ctrl-C 종료 정상.
+- 테스트: macOS에서 기존 테스트 4개가 실패하거나 간헐 실패했다.
+  `utf8_locale_for_decides_fallback`(macOS 폴백 값을 몰랐음), 환경변수를
+  바꾸는 테스트와 셸 테스트의 병렬 경합, 명령 에코에도 있는 문자열을
+  기다리던 `capture_raw_keeps_ansi`·`capture_raw_incremental`. 테스트만
+  고쳤다. `cargo test --workspace` 8회 연속 33개 통과.
+
+### 남은 점
+- Cmd+V 붙여넣기는 터미널로 전달되지 않았다 (이번 원인과 별개).
+- 터미널 크기는 80x24 고정이다. 창 크기에 맞춰 바뀌지 않는다.
+- 한글 IME 검증은 System Events 합성 키 입력(실제 한글 입력기
+  경유)으로 했다. 실제 키보드 타이핑으로 한 번 더 확인할 것.

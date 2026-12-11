@@ -120,6 +120,15 @@
       `npm run build` 통과. 단, `exti` 글자 자체의 출처는 이
       VM에서 재현하지 못했다 (터미널 응답도 아니고 앱 코드에도
       없음). 자세한 내용은 `docs/REVIEW.md` 후속 수정 6차 참고.
+- [x] **로컬 실행 피드백 수정 8차 (2026-12-11 밤, 맥에서 재현)**:
+      줄바꿈 반복의 실제 원인 — 프런트가 `capture_raw`에 Tauri 2
+      규칙(camelCase)과 다른 `known_bytes` 키를 보내서 백엔드가 매
+      tick 전체 버퍼를 `reset: false`로 돌려줬고, 프런트가 그것을
+      이어 썼다. 입력 루프가 아니었다 (PTY 쓰기 0건). `knownBytes`로
+      고치고 6차 응답 필터·7차 반복 입력 가드를 지웠다. 맥 WKWebView
+      한글 IME(`insertReplacementText`) 입력도 고쳤다. macOS에서 깨지던
+      테스트 4개를 고쳤다. 자세한 내용은 `docs/REVIEW.md` 후속 수정 8차
+      참고.
 - [x] **Rust 설치**: rustup stable, `cargo 1.100.1`, `rustc 1.100.1`.
       PATH에 `~/.cargo/bin` 추가가 필요하다 (`--no-modify-path`로 설치됨).
 

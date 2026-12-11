@@ -49,6 +49,10 @@ function codePoints(text: string): number {
 export class HangulComposer<T = undefined> {
   private pending = ''
   private pendingTarget: T | undefined = undefined
+  // `release()`로 IME 조합이 끝나기 전에 확정해 보낸 글자. IME는 이
+  // 글자를 계속 바꿀 수 있다(이미 출발한 ㅎ→하 이벤트 등). 그 바꿈은
+  // 새 대상에 적용하지 않고 버린다. 다음 조합이나 IME 밖의 키가 오면 비운다.
+  private released = ''
   private readonly emit: (text: string, target: T) => void
   private readonly preview: (text: string) => void
   private readonly target: () => T
@@ -91,6 +95,17 @@ export class HangulComposer<T = undefined> {
    */
   replace(removed: string, data: string): void {
     const pending = this.pending
+    if (!pending && this.released) {
+      const released = this.released
+      const r = removed || [...released].slice(-1).join('')
+      if (released.endsWith(r)) {
+        // `release()`로 보낸 글자를 IME가 계속 조합한다. 이미 보낸 글자도,
+        // 새 대상도 건드리지 않는다.
+        this.released = released.slice(0, released.length - r.length) + data
+        return
+      }
+      this.released = ''
+    }
     if (!pending) {
       if (removed === data) return
       this.emit('\x7f'.repeat(codePoints(removed)) + data, this.target())
@@ -112,6 +127,7 @@ export class HangulComposer<T = undefined> {
 
   /** 보류 중인 글자를 조합이 시작된 대상으로 확정해 보낸다. */
   commit(): void {
+    this.released = ''
     if (!this.pending) return
     const text = this.pending
     const target = this.pendingTarget as T
@@ -122,11 +138,26 @@ export class HangulComposer<T = undefined> {
   }
 
   /**
+   * IME 조합이 끝나기 전에 보류 글자를 확정해 보낸다 (대상 surface가
+   * 바뀔 때). 그 뒤에 오는 이 조합의 바꿈 이벤트는 무시한다: 새 대상에
+   * Backspace나 글자를 보내지 않고, 원래 대상에 이미 보낸 글자도 고치지
+   * 않는다.
+   */
+  release(): void {
+    const text = this.pending
+    this.commit()
+    this.released = text
+  }
+
+  /**
    * IME 밖의 Backspace. 보류 글자가 있으면 PTY로 보내지 않은 글자를
    * 지우고 true를 반환한다 (호출자는 Backspace를 PTY로 보내지 않는다).
    */
   backspace(): boolean {
-    if (!this.pending) return false
+    if (!this.pending) {
+      this.released = ''
+      return false
+    }
     const chars = [...this.pending]
     chars.pop()
     this.pending = chars.join('')
@@ -138,6 +169,7 @@ export class HangulComposer<T = undefined> {
   /** 보내지 않고 버린다 (터미널 정리 때). */
   discard(): void {
     this.pending = ''
+    this.released = ''
     this.pendingTarget = undefined
     this.preview('')
   }
@@ -174,9 +206,14 @@ const MODIFIER_KEYCODES = new Set([16, 17, 18, 20, 91, 92, 93, 224])
  * `target`은 지금 입력이 가는 곳(surface)이다. 보류 글자는 조합이
  * 시작된 순간의 대상으로 보낸다 (HangulComposer). 대상이 바뀔 때
  * 호출자는 `commit()`을 불러 보류 글자를 먼저 원래 대상으로 확정한다.
+ * 그 조합에 대해 늦게 오는 IME 바꿈 이벤트는 무시한다
+ * (`HangulComposer.release`).
  */
 export interface HangulImeHandle {
-  /** 보류 중인 글자를 조합이 시작된 대상으로 지금 확정해 보낸다. */
+  /**
+   * 대상이 바뀔 때 부른다. 보류 중인 글자를 조합이 시작된 대상으로 지금
+   * 확정해 보내고, 그 조합의 늦은 바꿈 이벤트는 무시한다.
+   */
   commit(): void
   /** 모든 처리기를 떼고 보류 글자를 버린다. */
   detach(): void
@@ -350,5 +387,9 @@ export function attachHangulIme<T = undefined>(
     composer.discard()
     view.remove()
   }
-  return { commit: onCommitEvent, detach }
+  const commitForSwitch = () => {
+    cancelCommitTimer()
+    composer.release()
+  }
+  return { commit: commitForSwitch, detach }
 }

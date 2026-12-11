@@ -71,3 +71,20 @@ test('질의가 없는 출력은 아무것도 보내지 않는다', async () => 
   t.routing.dispose()
   t.term.dispose()
 })
+
+test('쓰기가 예외로 실패하면 그 출처를 줄에서 빼서 뒤 쓰기의 응답이 제 surface로 간다', async () => {
+  const t = setup()
+  const write = t.term.write.bind(t.term)
+  // xterm이 쓰기를 버리는 경우(버퍼 초과)를 흉내 낸다.
+  t.term.write = () => {
+    throw new Error('write data discarded')
+  }
+  assert.throws(() => t.routing.write('A', 'lost\x1b[6n'), /discarded/)
+  t.term.write = write
+  t.view.surface = 'B'
+  t.routing.write('B', '\x1b[6n')
+  await t.flush()
+  assert.deepEqual(t.sent, [['reply', 'B', '\x1b[1;1R']])
+  t.routing.dispose()
+  t.term.dispose()
+})

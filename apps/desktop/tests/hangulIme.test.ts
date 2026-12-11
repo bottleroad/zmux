@@ -401,3 +401,42 @@ test('전환 경합 DOM: commit 전에 확정 키가 와도 보류 음절은 원
   ])
   f.detach()
 })
+
+test('전환 경합 DOM: 전환 때 확정한 조합의 늦은 바꿈(ㅎ→하)은 새 surface에 적용하지 않는다', () => {
+  const f = setup()
+  ime(f, 'insertText', 'ㅎ')
+  f.surface = 'B'
+  f.ime.commit() // App: surface 전환 effect. ㅎ은 A로 간다.
+  // 전환 전에 출발한 IME 바꿈 이벤트가 늦게 도착한다.
+  ime(f, 'insertReplacementText', '하', 1)
+  ime(f, 'insertReplacementText', '한', 1)
+  assert.deepEqual(f.routed, [['ㅎ', 'A']], 'B에 Backspace나 하가 가면 안 된다')
+  // 새 조합은 B로 간다.
+  ime(f, 'insertText', 'ㄱ')
+  key(f, 'Enter', 13)
+  assert.deepEqual(f.routed, [
+    ['ㅎ', 'A'],
+    ['ㄱ', 'B'],
+  ])
+  f.detach()
+})
+
+test('전환 경합 DOM: beforeinput 없이 온 늦은 바꿈도 무시하고, IME 밖의 키 뒤의 바꿈은 평소대로 처리한다', () => {
+  const f = setup()
+  ime(f, 'insertText', 'ㅎ')
+  f.surface = 'B'
+  f.ime.commit()
+  // beforeinput을 못 받은 바꿈.
+  f.fire('input', { inputType: 'insertReplacementText', data: '하', isComposing: false })
+  assert.deepEqual(f.routed, [['ㅎ', 'A']])
+  // IME 밖의 키가 오면 그 조합은 끝났다. 뒤의 자동 고침은 B에 바로 간다.
+  key(f, 'ArrowLeft', 37)
+  const ta = f.textarea
+  ta.value = 'teh'
+  ime(f, 'insertReplacementText', 'the', 3)
+  assert.deepEqual(f.routed, [
+    ['ㅎ', 'A'],
+    ['\x7f\x7f\x7fthe', 'B'],
+  ])
+  f.detach()
+})

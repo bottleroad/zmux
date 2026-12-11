@@ -34,7 +34,8 @@ export function attachReplyRouting(
   handlers: ReplyRoutingHandlers,
 ): ReplyRouting {
   // 아직 해석이 끝나지 않은 쓰기의 출처 surface. 쓴 순서대로다.
-  const writing: string[] = []
+  // 항목은 쓰기마다 새 객체라서 실패한 쓰기의 항목만 골라 뺄 수 있다.
+  const writing: Array<{ origin: string }> = []
   // 지금 해석 중인 질의의 출처. 질의 처리기가 정하고, 응답 onData가
   // 쓴다. 질의 해석과 응답 onData는 같은 쓰기 태스크 안에서 동기로
   // 일어나므로 마이크로태스크에서 지운다 (그 사이에 사용자 입력은 없다).
@@ -42,7 +43,7 @@ export function attachReplyRouting(
   let replyPending = false
   const markReply = () => {
     replyPending = true
-    replyOrigin = writing[0] ?? null
+    replyOrigin = writing[0]?.origin ?? null
     queueMicrotask(() => {
       replyPending = false
       replyOrigin = null
@@ -76,10 +77,20 @@ export function attachReplyRouting(
   return {
     write(origin, data) {
       if (!data) return
-      writing.push(origin)
-      term.write(data, () => {
-        writing.shift()
-      })
+      const entry = { origin }
+      writing.push(entry)
+      try {
+        term.write(data, () => {
+          writing.shift()
+        })
+      } catch (e) {
+        // xterm이 쓰기를 받지 않았다(예: 버퍼 초과로 버림). 이 쓰기의
+        // 콜백은 오지 않으므로 항목을 빼지 않으면 뒤 쓰기의 응답이 이
+        // 출처로 간다.
+        const i = writing.indexOf(entry)
+        if (i >= 0) writing.splice(i, 1)
+        throw e
+      }
     },
     dispose() {
       for (const hook of hooks) hook.dispose()

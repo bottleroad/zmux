@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { Terminal } from '@xterm/xterm'
 import '@xterm/xterm/css/xterm.css'
-import { call } from './tauri'
+import { call, callChecked } from './tauri'
 import { useZmuxStore, type PaneInfo } from './store'
 import { buildLayout, type LayoutNode } from './layout'
 import { attachHangulIme } from './hangulIme'
@@ -25,7 +25,8 @@ function statusBadge(status: string): { background: string; label: string } {
  * Input: xterm onData sends raw bytes to the surface through the
  * `send_surface` Tauri command (Enter arrives as \r, Ctrl-C as
  * 0x03 — the PTY line discipline handles them). 터미널 질의 응답은
- * `send_reply`로 따로 보낸다 (셸이 전경이면 서버가 버린다). 한글
+ * `send_reply`로 따로 보낸다 (질의한 프로그램이 아직 전경일 때만
+ * 서버가 쓴다). 한글
  * IME는 확정된 음절만 보낸다 (hangulIme.ts).
  * Output: 증분 `capture_raw`를 100ms 간격으로 폴링해 새로 생긴
  * 출력만 `term.write()`로 그린다. 이스케이프를 xterm.js가 직접
@@ -54,6 +55,8 @@ function PaneView({
   const termRef = useRef<Terminal | null>(null)
   const renderedRef = useRef('')
   const surfaceIdRef = useRef<string | null>(null)
+  const [captureError, setCaptureError] = useState<string | null>(null)
+  const [inputError, setInputError] = useState<string | null>(null)
   const surface = pane.surfaces.find((s) => s.id === pane.focused_surface) ?? pane.surfaces[0]
   surfaceIdRef.current = surface ? surface.id : null
 
@@ -68,9 +71,13 @@ function PaneView({
     termRef.current = term
     renderedRef.current = ''
     // PTY로 보내는 입력과 질의 응답을 한 줄로 세워 차례대로 보낸다.
-    // invoke를 겹쳐 부르면 도착 순서가 보장되지 않는다. 보내는 중에
-    // 쌓인 같은 종류의 입력은 하나로 합친다.
-    type Outgoing = { cmd: 'send_surface' | 'send_reply'; text: string }
+    // invoke를 겹쳐 부르면 도착 순서가 보장되지 않는다. 대상 surface는
+    // 입력이 생긴 순간에 정한다: 보내기를 기다리는 동안 pane의 surface가
+    // 바뀌어도 이전 입력은 원래 surface로 간다. 보내는 중에 쌓인 같은
+    // 종류·같은 surface의 입력은 하나로 합친다. 전송이 실패하면(예외나
+    // `ok: false`) pane에 오류를 보이고 콘솔에 남긴 뒤 다음 항목을 계속
+    // 보낸다.
+    type Outgoing = { cmd: 'send_surface' | 'send_reply'; surface: string; text: string }
     const queue: Outgoing[] = []
     let sending = false
     let disposed = false
@@ -79,25 +86,28 @@ function PaneView({
       sending = true
       while (queue.length > 0 && !disposed) {
         const item = queue.shift()!
-        const sid = surfaceIdRef.current
-        if (!sid) continue
         try {
-          await call(item.cmd, { surface: sid, text: item.text })
+          await callChecked(item.cmd, { surface: item.surface, text: item.text })
+          if (!disposed) setInputError(null)
         } catch (e) {
-          // 입력이 조용히 버려지면 "타이핑이 안 된다"로만 보인다.
-          // 배너에 원인을 보여준다.
-          useZmuxStore.setState({
-            backendError: e instanceof Error ? e.message : `${item.cmd} failed`,
-          })
+          const message = e instanceof Error ? e.message : String(e)
+          console.error(`[zmux] ${item.cmd} to ${item.surface} failed:`, message)
+          if (!disposed) setInputError(`${item.surface}: ${message}`)
         }
       }
       sending = false
     }
     const enqueue = (cmd: Outgoing['cmd'], text: string) => {
       if (!text) return
+      const surface = surfaceIdRef.current
+      if (!surface) {
+        console.error('[zmux] input dropped: pane has no surface')
+        setInputError('입력을 보낼 surface가 없습니다.')
+        return
+      }
       const last = queue[queue.length - 1]
-      if (last && last.cmd === cmd) last.text += text
-      else queue.push({ cmd, text })
+      if (last && last.cmd === cmd && last.surface === surface) last.text += text
+      else queue.push({ cmd, surface, text })
       void pump()
     }
     const send = (data: string) => enqueue('send_surface', data)
@@ -106,9 +116,11 @@ function PaneView({
     // DSR, DECRQM, 창 보고, OSC 색 질의, DECRQSS)에 xterm이 답하면
     // onData로 나온다. 사용자 입력과 섞이지 않게 질의를 해석하는
     // 순간에 표시를 해 두고, 그 표시가 있는 onData는 `send_reply`로
-    // 보낸다. 서버는 셸이 PTY 전경이면 응답을 버린다: 셸 라인
-    // 편집기가 응답을 키 입력으로 읽어 `;1R` 같은 쓰레기가 남기
-    // 때문이다. claude 같은 TUI가 전경이면 응답을 그대로 전달한다.
+    // 보낸다. 서버는 응답을 같은 종류의 미응답 질의와 짝짓고, 그
+    // 질의를 읽은 순간의 전경 프로세스 그룹이 지금도 전경일 때만
+    // 쓴다. 질의한 프로그램이 끝났거나 작업이 바뀐 뒤의 늦은 응답은
+    // 셸 라인 편집기에 `;1R` 같은 쓰레기로 남으므로 버린다. 셸 내장
+    // read나 claude 같은 TUI는 계속 전경이므로 응답을 받는다.
     // 질의 해석은 출력 쓰기 태스크 안에서 동기로 끝나므로 표시는
     // 마이크로태스크에서 지운다 (그 사이에 사용자 입력은 없다).
     let replyPending = false
@@ -165,7 +177,6 @@ function PaneView({
     if (focused) termRef.current?.focus()
   }, [focused])
 
-  const [captureError, setCaptureError] = useState<string | null>(null)
 
   // 증분 캡처 폴링: 서버에 이미 그린 바이트 수를 보내고,
   // 그 뒤에 생긴 출력만 받아서 그린다. 매번 전체 버퍼를 받으면
@@ -320,6 +331,11 @@ function PaneView({
       {captureError && (
         <div style={{ background: '#3a1111', color: '#f85149', fontSize: 12, padding: '4px 8px' }}>
           출력 오류: {captureError}
+        </div>
+      )}
+      {inputError && (
+        <div style={{ background: '#3a1111', color: '#f85149', fontSize: 12, padding: '4px 8px' }}>
+          입력 전송 오류: {inputError}
         </div>
       )}
       <div ref={containerRef} style={{ flex: 1, minHeight: 0 }} />

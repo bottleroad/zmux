@@ -989,6 +989,43 @@ mod tests {
     }
 
     #[test]
+    fn capture_raw_without_known_bytes_returns_full_buffer() {
+        // 옛 프런트/클라이언트는 known_bytes 없이 CaptureRaw를 보낸다.
+        // serde default로 0이 돼 전체 버퍼가 와야 한다 (예전에는
+        // `missing field known_bytes` 에러로 터미널이 텅 비었다).
+        let mut server = ServerState::new();
+        server
+            .handle_request(Request::SendSurface {
+                surface: "surface:1".to_string(),
+                text: "echo old-client-check\n".to_string(),
+            })
+            .data
+            .unwrap();
+        let req: Request =
+            serde_json::from_str(r#"{"method":"capture_raw","surface":"surface:1"}"#)
+                .expect("old-style CaptureRaw should deserialize");
+        let start = Instant::now();
+        let mut saw_output = false;
+        while start.elapsed() < Duration::from_secs(10) {
+            let res = server.handle_request(req.clone());
+            assert!(res.ok, "old-style CaptureRaw failed: {:?}", res.error);
+            if let Some(data) = res.data {
+                if data
+                    .get("output")
+                    .and_then(|o| o.as_str())
+                    .map(|o| o.contains("old-client-check"))
+                    .unwrap_or(false)
+                {
+                    saw_output = true;
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(saw_output, "old-style CaptureRaw did not return output");
+    }
+
+    #[test]
     fn capture_raw_incremental() {
         // known_bytes 이후의 출력만 온다. 프런트가 매번 전체
         // 버퍼를 받지 않게 한다.

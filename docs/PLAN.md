@@ -94,6 +94,17 @@
       클릭 시(헤더 포함) 터미널에 먼저 포커스를 준다. 입력
       전송 실패는 배너에 원인을 보여주게 했다. `npm run build`
       통과. 자세한 내용은 `docs/REVIEW.md` 후속 수정 4차 참고.
+- [x] **로컬 실행 피드백 수정 5차 (2026-12-11 밤)**:
+      빈 검은 화면 — 3차에서 `CaptureRaw`에 `known_bytes`를
+      필수로 추가했더니 옛 프런트가 매 tick `missing field
+      known_bytes` 에러를 받고 아무것도 안 그렸다. `known_bytes`
+      기본값 0 + Tauri `Option<u64>` + 옛 백엔드 응답 폴백으로
+      버전 어긋남에도 화면이 비지 않게 했다. 캡처 실패는 pane에
+      빨간 오류 줄로 보여준다. D2Coding 폰트 적용(전체 글씨 +
+      터미널, jsDelivr CDN @font-face + CSP `font-src` 허용).
+      `cargo test --workspace --offline` 33개 통과 + 소켓
+      재현으로 수정 전후 확인. 자세한 내용은 `docs/REVIEW.md`
+      후속 수정 5차 참고.
 - [x] **Rust 설치**: rustup stable, `cargo 1.100.1`, `rustc 1.100.1`.
       PATH에 `~/.cargo/bin` 추가가 필요하다 (`--no-modify-path`로 설치됨).
 

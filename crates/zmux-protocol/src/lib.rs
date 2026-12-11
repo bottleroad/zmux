@@ -32,7 +32,11 @@ pub enum Request {
     CaptureRaw {
         surface: String,
         /// 프런트가 이미 그린 바이트 수 (UTF-8 바이트 기준).
-        /// 0이면 전체 버퍼를 반환한다.
+        /// 0이면 전체 버퍼를 반환한다. 옛 클라이언트가 이 필드 없이
+        /// 보내면 0으로 간주한다 — 필수를 유지하면 옛 프런트가
+        /// 매번 `missing field known_bytes` 에러를 받고 터미널이
+        /// 텅 빈 검은 화면이 된다.
+        #[serde(default)]
         known_bytes: u64,
     },
     SendMessage {
@@ -125,4 +129,38 @@ pub struct Response {
     pub data: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capture_raw_known_bytes_defaults_to_zero() {
+        // 옛 클라이언트는 known_bytes 없이 CaptureRaw를 보낸다.
+        // 없으면 0(전체 버퍼)이다. 필수를 유지하면 옛 프런트가
+        // 매번 `missing field known_bytes` 에러를 받고 터미널이
+        // 텅 빈 검은 화면이 된다.
+        let req: Request =
+            serde_json::from_str(r#"{"method":"capture_raw","surface":"surface:1"}"#)
+                .expect("old-style CaptureRaw should deserialize");
+        match req {
+            Request::CaptureRaw {
+                surface,
+                known_bytes,
+            } => {
+                assert_eq!(surface, "surface:1");
+                assert_eq!(known_bytes, 0);
+            }
+            other => panic!("unexpected request: {other:?}"),
+        }
+        let req: Request = serde_json::from_str(
+            r#"{"method":"capture_raw","surface":"surface:1","known_bytes":42}"#,
+        )
+        .expect("new-style CaptureRaw should deserialize");
+        match req {
+            Request::CaptureRaw { known_bytes, .. } => assert_eq!(known_bytes, 42),
+            other => panic!("unexpected request: {other:?}"),
+        }
+    }
 }

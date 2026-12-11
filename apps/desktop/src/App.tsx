@@ -56,7 +56,11 @@ function PaneView({
 
   useEffect(() => {
     if (!containerRef.current) return
-    const term = new Terminal({ cursorBlink: true, fontSize: 13 })
+    const term = new Terminal({
+      cursorBlink: true,
+      fontSize: 13,
+      fontFamily: "'D2Coding', monospace",
+    })
     term.open(containerRef.current)
     termRef.current = term
     renderedRef.current = ''
@@ -90,6 +94,8 @@ function PaneView({
     if (focused) termRef.current?.focus()
   }, [focused])
 
+  const [captureError, setCaptureError] = useState<string | null>(null)
+
   // 증분 캡처 폴링: 서버에 이미 그린 바이트 수를 보내고,
   // 그 뒤에 생긴 출력만 받아서 그린다. 매번 전체 버퍼를 받으면
   // 세션이 길어질수록 폴링이 느려진다. 100ms 간격으로 돌려
@@ -109,12 +115,31 @@ function PaneView({
           surface: sid,
           known_bytes: encoder.encode(renderedRef.current).length,
         })
-        if (!res.ok) return
+        if (!res.ok) {
+          // 출력을 못 가져오면 텅 빈 검은 화면만 보인다. 에러를
+          // pane에 보여줘야 원인을 알 수 있다.
+          setCaptureError(res.error ?? 'capture_raw failed')
+          return
+        }
+        setCaptureError(null)
         const data = res.data as { output?: string; reset?: boolean } | undefined
         const output = data?.output ?? ''
         const term = termRef.current
         if (!term) return
-        if (data?.reset) {
+        if (data?.reset === undefined) {
+          // 옛 백엔드 응답에는 reset이 없다. 전체 버퍼가 온
+          // 것이므로 접두사 비교로 새 부분만 그린다.
+          const prev = renderedRef.current
+          if (output.startsWith(prev)) {
+            const next = output.slice(prev.length)
+            if (next) term.write(next)
+            renderedRef.current = output
+          } else {
+            term.clear()
+            term.write(output)
+            renderedRef.current = output
+          }
+        } else if (data.reset) {
           term.clear()
           term.write(output)
           renderedRef.current = output
@@ -122,8 +147,8 @@ function PaneView({
           term.write(output)
           renderedRef.current += output
         }
-      } catch {
-        // Backend down: keep the last frame.
+      } catch (e) {
+        setCaptureError(e instanceof Error ? e.message : 'capture_raw failed')
       } finally {
         inFlight = false
       }
@@ -203,6 +228,11 @@ function PaneView({
           </>
         )}
       </div>
+      {captureError && (
+        <div style={{ background: '#3a1111', color: '#f85149', fontSize: 12, padding: '4px 8px' }}>
+          출력 오류: {captureError}
+        </div>
+      )}
       <div ref={containerRef} style={{ flex: 1, minHeight: 0 }} />
       {surface && surface.inbox.length > 0 && (
         <details style={{ background: '#1a1a1a', color: '#ddd', fontSize: 12, padding: '4px 8px' }}>

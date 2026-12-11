@@ -1,0 +1,34 @@
+/* D2Coding — 네이버 코딩용 폰트. 앱의 모든 글씨(헤더·버튼·입력창)와
+ * 터미널에 쓴다. xterm.js의 fontFamily는 App.tsx에서 따로 지정한다.
+ *
+ * TTF는 바이너리라 GitHub 스냅샷 push에 올릴 수 없어서 jsDelivr
+ * CDN에서 받는다 (아래 주소의 커밋은 2026-12-11에 확인한
+ * naver/d2-coding-font 기본 브랜치 head다). 맥에 D2Coding이
+ * 설치돼 있으면 시스템 폰트를 먼저 쓴다 — 그 경우 오프라인에서도
+ * 동작한다. 오프라인 설치: D2Coding-Regular.ttf를 받아 더블클릭.
+ */
+@font-face {
+  font-family: 'D2Coding';
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url('https://cdn.jsdelivr.net/gh/naver/d2-coding-font@48d294137e3b65158deef2f5846d2e335e43f92f/fonts/ttf/D2Coding-Regular.ttf')
+    format('truetype');
+}
+@font-face {
+  font-family: 'D2Coding';
+  font-style: normal;
+  font-weight: 700;
+  font-display: swap;
+  src: url('https://cdn.jsdelivr.net/gh/naver/d2-coding-font@48d294137e3b65158deef2f5846d2e335e43f92f/fonts/ttf/D2Coding-Bold.ttf')
+    format('truetype');
+}
+
+body,
+button,
+input,
+select,
+textarea,
+summary {
+  font-family: 'D2Coding', ui-monospace, SFMono-Regular, Menlo, monospace;
+}

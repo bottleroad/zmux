@@ -317,3 +317,54 @@ xterm.js는 자기 textarea가 포커스돼야 키 입력을 받는다.
 - 라이브 Tauri 창 검증은 여전히 이 VM에서 못 한다. 사용자가
   로컬에서 확인할 것 — 실행 직후 클릭 없이 바로 타이핑이
   돼야 한다.
+
+## 후속 수정 5차 (2026-12-11 밤, 빈 검은 화면 + D2Coding)
+
+### 1. 터미널이 텅 빈 검은 화면 — 프런트/백엔드 버전 어긋남
+증상: 프롬프트(`~`)도 없이 검은 화면만 나오고 타이핑도 안 됨.
+원인 추적: pane이 보이는 것으로 보아 `refresh()`(백엔드 연결)는
+되는데, `capture_raw`만 실패하는 상태였다. 소켓에 직접
+옛날 형식 요청을 보내 재현했다:
+`{"method":"capture_raw","surface":"surface:1"}` (known_bytes 없음)
+→ `{"ok":false,"error":"invalid request: missing field
+`known_bytes`"}`. 3차에서 `CaptureRaw`에 `known_bytes`를 필수로
+추가했더니, 그 필드 없이 부르는 옛 프런트는 매 tick마다
+에러를 받고 아무것도 그리지 못했다. 에코도 안 보이니
+타이핑이 안 되는 것처럼 보였다. 초점이 문제가 아니었다.
+수정 (호환성을 깨지 않게):
+- 프로토콜: `known_bytes`에 `#[serde(default)]` — 없으면 0
+  (전체 버퍼)으로 간주한다.
+- Tauri command: `known_bytes: Option<u64>` — 없어도 동작한다.
+- 프런트: 옛 백엔드 응답에는 `reset`이 없으므로, 그 경우
+  접두사 비교(예전 방식)로 새 부분만 그린다. 새 프런트+옛
+  백엔드 조합도 동작한다.
+- 캡처가 실패하면 pane 안에 빨간 오류 줄을 보여준다. 전에는
+  조용히 버려져서 빈 화면만 남았다.
+검증: 수정 전후로 같은 소켓 재현을 돌렸다. 수정 전 옛날 형식은
+`missing field known_bytes` 에러, 수정 후에는 프롬프트 출력이
+돌아온다 (`ok:true`, `root@...:~#`). 테스트:
+`capture_raw_known_bytes_defaults_to_zero`(프로토콜),
+`capture_raw_without_known_bytes_returns_full_buffer`(서버).
+`cargo test --workspace --offline` **33개 전부 통과**
+(CLI 3 + core 4 + protocol 1 + pty 9 + server 16).
+- `pnpm tauri dev`는 pull 뒤에 완전히 껐다가 다시 켜야 한다.
+  프런트(HMR)와 Rust 백엔드(재빌드)가 따로 갱신돼서 어긋나면
+  이런 일이 생긴다. 이번 수정으로 어긋나도 화면이 비지는
+  않지만, 완전히 껐다 켜는 게 확실하다.
+
+### 2. D2Coding 폰트 적용
+- `apps/desktop/src/index.css`에 `@font-face`(Regular 400 /
+  Bold 700)를 추가하고 `body, button, input, select, textarea,
+  summary`에 `font-family: 'D2Coding', ...`을 적용했다.
+  xterm.js도 `fontFamily: "'D2Coding', monospace"`로 지정했다.
+- TTF는 바이너리라 GitHub 스냅샷 push에 올릴 수 없어서
+  jsDelivr CDN에서 받는다 (커밋 고정 주소,
+  `naver/d2-coding-font@48d29413...`). CSP에도 `font-src
+  'self' https://cdn.jsdelivr.net`을 추가했다 — 원래 CSP가
+  `default-src 'self'`라 CDN 폰트가 막혔을 것이다.
+- 맥에 D2Coding이 설치돼 있으면 시스템 폰트를 먼저 쓴다
+  (오프라인에서도 동작). 빌드 결과 CSS에 D2Coding
+  @font-face가 들어 있는 것을 확인했다.
+- 라이브 Tauri 창 검증은 여전히 이 VM에서 못 한다. 사용자가
+  로컬에서 확인할 것 — 프롬프트가 바로 보이고, 글씨가
+  D2Coding으로 바뀌었는지, 클릭 없이 타이핑이 되는지.

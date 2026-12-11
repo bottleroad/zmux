@@ -34,29 +34,6 @@ function statusBadge(status: string): { background: string; label: string } {
  */
 const encoder = new TextEncoder()
 
-/**
- * 터미널 질의 응답인지 본다. xterm.js는 셸이 보낸 질의(커서 위치
- * `\x1b[6n`, 장치 속성 `\x1b[c` 등)에 CPR `\x1b[24;1R`, DA
- * `\x1b[?1;2c` 같은 응답을 onData로 내놓는다. 셸 프롬프트(zsh)가
- * 이 응답을 기대하지 않으면 명령줄에 쓰레기(`;1R`, `1;2c`)로 남아
- * 엉뚱한 명령을 실행한다. 그래서 응답만으로 이뤄진 onData는
- * PTY로 보내지 않고 버린다. 붙여넣기처럼 일반 텍스트와 섞인
- * 경우는 건드리지 않는다 (전체를 응답으로만 이뤄졌을 때만 버림).
- */
-function isTerminalResponse(data: string): boolean {
-  if (data.length === 0) return false
-  let rest = data
-  while (rest.length > 0) {
-    const m =
-      /^(\x1b\[[0-9;?><=]*[Rcnt]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\))/.exec(
-        rest,
-      )
-    if (!m) return false
-    rest = rest.slice(m[0].length)
-  }
-  return true
-}
-
 function PaneView({
   pane,
   focused,
@@ -74,18 +51,6 @@ function PaneView({
   const termRef = useRef<Terminal | null>(null)
   const renderedRef = useRef('')
   const surfaceIdRef = useRef<string | null>(null)
-  // 반복 입력 차단: 사람이 칠 수 없는 속도로 같은 입력이 계속
-  // 들어오면 (실행 직후 아무 입력 없이 Enter가 반복되는 현상)
-  // 그 입력을 PTY로 더 이상 보내지 않고 배너로 알린다. 정상
-  // 타이핑은 payload가 계속 바뀌고, 붙여넣기는 한 번에 큰 chunk로
-  // 오므로 걸리지 않는다. 다른 키가 들어오면 차단이 풀린다.
-  const inputGuardRef = useRef({
-    last: '',
-    count: 0,
-    firstAt: 0,
-    blocked: false,
-  })
-  const [inputLoop, setInputLoop] = useState<string | null>(null)
   const surface = pane.surfaces.find((s) => s.id === pane.focused_surface) ?? pane.surfaces[0]
   surfaceIdRef.current = surface ? surface.id : null
 
@@ -102,39 +67,6 @@ function PaneView({
     const dataDisp = term.onData((data) => {
       const sid = surfaceIdRef.current
       if (!sid) return
-      // 풀스크린 TUI(claude 등)는 대체 버퍼를 쓰고 질의 응답이
-      // 필요하므로 그대로 보낸다. 일반 버퍼(셸 프롬프트)에서는
-      // 응답이 쓰레기 입력이 되므로 버린다.
-      if (
-        term.buffer.active !== term.buffer.alternate &&
-        isTerminalResponse(data)
-      ) {
-        return
-      }
-      // 반복 입력 루프 차단. 같은 payload가 1.5초 이상 계속
-      // 똑같이 들어오면 사람이 친 게 아니다 (키 반복은 2초를
-      // 넘겨 누르고 있는 경우가 거의 없다). 그 입력을 멈추고
-      // 배너에 정확히 뭔지를 보여준다 — 원인을 특정하는 단서다.
-      const g = inputGuardRef.current
-      const now = Date.now()
-      if (data === g.last) {
-        g.count += 1
-        if (g.count >= 25 && now - g.firstAt >= 1500 && !g.blocked) {
-          g.blocked = true
-          const shown = JSON.stringify(data)
-          console.log('[zmux] repeated input blocked:', shown, 'x', g.count)
-          setInputLoop(`반복 입력이 감지돼 전송을 멈췄습니다: ${shown} (${g.count}회)`)
-        }
-        if (g.blocked) return
-      } else {
-        g.last = data
-        g.count = 1
-        g.firstAt = now
-        if (g.blocked) {
-          g.blocked = false
-          setInputLoop(null)
-        }
-      }
       void call('send_surface', { surface: sid, text: data }).catch((e: unknown) => {
         // 입력이 조용히 버려지면 "타이핑이 안 된다"로만 보인다.
         // 배너에 원인을 보여준다.
@@ -183,9 +115,15 @@ function PaneView({
       if (inFlight || cancelled) return
       inFlight = true
       try {
+        // Tauri 2는 command 인자 키를 camelCase로 받는다. Rust의
+        // `known_bytes`는 JS에서 `knownBytes`로 보내야 한다.
+        // `known_bytes`로 보내면 인자가 없는 것으로 처리돼 백엔드가
+        // 0으로 보고 매 tick 전체 버퍼를 `reset: false`로 돌려준다.
+        // 그러면 같은 출력(프롬프트)이 100ms마다 다시 이어 써져서
+        // 줄바꿈이 끝없이 반복되는 것처럼 보인다.
         const res = await call('capture_raw', {
           surface: sid,
-          known_bytes: encoder.encode(renderedRef.current).length,
+          knownBytes: encoder.encode(renderedRef.current).length,
         })
         if (cancelled) return
         if (!res.ok) {
@@ -311,11 +249,6 @@ function PaneView({
       {captureError && (
         <div style={{ background: '#3a1111', color: '#f85149', fontSize: 12, padding: '4px 8px' }}>
           출력 오류: {captureError}
-        </div>
-      )}
-      {inputLoop && (
-        <div style={{ background: '#3a2a11', color: '#e5a00d', fontSize: 12, padding: '4px 8px' }}>
-          {inputLoop}
         </div>
       )}
       <div ref={containerRef} style={{ flex: 1, minHeight: 0 }} />

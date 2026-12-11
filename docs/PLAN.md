@@ -166,6 +166,9 @@
       폴링 대신 서버가 출력 이벤트를 밀어 주게(Tauri 이벤트) 바꿔 질의에서
       응답까지의 지연을 줄인다. 지연이 줄어도 한계는 일반 터미널과 같은
       수준으로 남는다.
+- [ ] **후속 — surface별 그린 바이트 수**: `App.tsx`의 `renderedRef`(이미
+      그린 출력)는 pane마다 하나라서 surface가 바뀌어도 초기화하지 않는다.
+      새 surface의 첫 `capture_raw`가 어긋날 수 있다.
 - **MVP 이후 (범위 밖)**: `swap-pane`, workspace 관리 명령
   (switch/rename/close)의 서버 노출, PTY 출력 버퍼 상한,
   `zmux up` 부분 실패 시 완전 롤백 — `docs/REVIEW.md` 5절 참고.

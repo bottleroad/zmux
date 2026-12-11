@@ -141,9 +141,11 @@ export class HangulComposer<T = undefined> {
    * IME 조합이 끝나기 전에 보류 글자를 확정해 보낸다 (대상 surface가
    * 바뀔 때). 그 뒤에 오는 이 조합의 바꿈 이벤트는 무시한다: 새 대상에
    * Backspace나 글자를 보내지 않고, 원래 대상에 이미 보낸 글자도 고치지
-   * 않는다.
+   * 않는다. 보류 글자가 없으면 아무것도 바꾸지 않는다: 연속 전환
+   * (A→B→C)에서도 앞 전환의 무시 상태를 유지한다.
    */
   release(): void {
+    if (!this.pending) return
     const text = this.pending
     this.commit()
     this.released = text

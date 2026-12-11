@@ -440,3 +440,21 @@ test('전환 경합 DOM: beforeinput 없이 온 늦은 바꿈도 무시하고, I
   ])
   f.detach()
 })
+
+test('전환 경합 DOM: A→B→C 연속 전환 뒤 늦은 바꿈(ㅎ→하)도 C에 적용하지 않는다', () => {
+  const f = setup()
+  ime(f, 'insertText', 'ㅎ')
+  f.surface = 'B'
+  f.ime.commit() // A→B: ㅎ은 A로 간다.
+  f.surface = 'C'
+  f.ime.commit() // B→C: 보류 글자가 없다. 앞 조합의 무시 상태를 지우면 안 된다.
+  ime(f, 'insertReplacementText', '하', 1)
+  assert.deepEqual(f.routed, [['ㅎ', 'A']], 'C에 Backspace나 하가 가면 안 된다')
+  ime(f, 'insertText', 'ㄱ')
+  key(f, 'Enter', 13)
+  assert.deepEqual(f.routed, [
+    ['ㅎ', 'A'],
+    ['ㄱ', 'C'],
+  ])
+  f.detach()
+})

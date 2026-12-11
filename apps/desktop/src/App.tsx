@@ -24,12 +24,16 @@ function statusBadge(status: string): { background: string; label: string } {
  * Input: xterm onData sends raw bytes to the surface through the
  * `send_surface` Tauri command (Enter arrives as \r, Ctrl-C as
  * 0x03 — the PTY line discipline handles them).
- * Output: `capture_raw` (ANSI 그대로)를 600ms 간격으로 폴링해
- * 아직 그리지 않은 접미사만 `term.write()`로 그린다. 이스케이프를
- * xterm.js가 직접 해석해야 claude 같은 풀스크린 TUI가 동작한다.
- * strip한 텍스트를 쓰면 TUI의 화면 다시 그리기가 전부
- * 평문으로 쌓여서 화면이 망가진다.
+ * Output: 증분 `capture_raw`를 100ms 간격으로 폴링해 새로 생긴
+ * 출력만 `term.write()`로 그린다. 이스케이프를 xterm.js가 직접
+ * 해석해야 claude 같은 풀스크린 TUI가 동작한다.
+ * Focus: xterm.js는 자기 textarea가 포커스돼야 키 입력을 받는다.
+ * 그래서 포커스된 pane은 마운트·포커스 변경·클릭 때마다
+ * `term.focus()`를 부른다. 이걸 안 하면 실행 직후에는
+ * 타이핑이 안 된다 (클릭해야만 입력이 됐었다).
  */
+const encoder = new TextEncoder()
+
 function PaneView({
   pane,
   focused,
@@ -59,8 +63,12 @@ function PaneView({
     const dataDisp = term.onData((data) => {
       const sid = surfaceIdRef.current
       if (!sid) return
-      void call('send_surface', { surface: sid, text: data }).catch(() => {
-        // Backend down: input is dropped, the banner explains why.
+      void call('send_surface', { surface: sid, text: data }).catch((e: unknown) => {
+        // 입력이 조용히 버려지면 "타이핑이 안 된다"로만 보인다.
+        // 배너에 원인을 보여준다.
+        useZmuxStore.setState({
+          backendError: e instanceof Error ? e.message : 'send_surface failed',
+        })
       })
     })
     return () => {
@@ -73,16 +81,29 @@ function PaneView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pane.id])
 
+  // 포커스된 pane의 터미널에 키보드 포커스를 준다. xterm.js는
+  // 자기 textarea가 포커스돼야 키 입력을 받는데, 앱이 한 번도
+  // term.focus()를 안 불러서 실행 직후에는 타이핑이 안 됐다.
+  // 클릭으로 포커스를 옮기거나 분할로 터미널이 다시 만들어져도
+  // 이 effect가 포커스를 되돌린다.
+  useEffect(() => {
+    if (focused) termRef.current?.focus()
+  }, [focused])
+
   // 증분 캡처 폴링: 서버에 이미 그린 바이트 수를 보내고,
   // 그 뒤에 생긴 출력만 받아서 그린다. 매번 전체 버퍼를 받으면
   // 세션이 길어질수록 폴링이 느려진다. 100ms 간격으로 돌려
   // 입력 에코가 눈에 띄게 늦지 않게 한다. UTF-8 바이트 수는
   // TextEncoder로 잰다 (JS 문자열 길이는 UTF-16 단위라 다르다).
-  const encoder = new TextEncoder()
   useEffect(() => {
     if (!surface) return
     const sid = surface.id
+    // tick이 100ms보다 오래 걸리면 다음 tick이 겹쳐서 같은
+    // 출력을 두 번 그릴 수 있다. 겹치는 tick은 건너뛴다.
+    let inFlight = false
     const tick = async () => {
+      if (inFlight) return
+      inFlight = true
       try {
         const res = await call('capture_raw', {
           surface: sid,
@@ -103,6 +124,8 @@ function PaneView({
         }
       } catch {
         // Backend down: keep the last frame.
+      } finally {
+        inFlight = false
       }
     }
     void tick()
@@ -113,7 +136,10 @@ function PaneView({
   const badge = surface ? statusBadge(surface.status) : null
   return (
     <div
-      onClick={onFocus}
+      onClick={() => {
+        termRef.current?.focus()
+        onFocus()
+      }}
       onContextMenu={(e) => {
         e.preventDefault()
         onContextMenu(e.clientX, e.clientY)

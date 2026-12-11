@@ -87,6 +87,13 @@
       `cargo test --workspace --offline` 31개 통과 + C 로케일
       서버 E2E(한글 왕복, � 0개) 확인. 자세한 내용은
       `docs/REVIEW.md` 후속 수정 3차 참고.
+- [x] **로컬 실행 피드백 수정 4차 (2026-12-11 밤)**:
+      타이핑 안 됨 — xterm.js textarea에 포커스가 없어서 생긴
+      문제. 앱이 `term.focus()`를 한 번도 안 불렀다. 포커스된
+      pane은 마운트·포커스 변경 때마다 포커스를 주고, pane
+      클릭 시(헤더 포함) 터미널에 먼저 포커스를 준다. 입력
+      전송 실패는 배너에 원인을 보여주게 했다. `npm run build`
+      통과. 자세한 내용은 `docs/REVIEW.md` 후속 수정 4차 참고.
 - [x] **Rust 설치**: rustup stable, `cargo 1.100.1`, `rustc 1.100.1`.
       PATH에 `~/.cargo/bin` 추가가 필요하다 (`--no-modify-path`로 설치됨).
 

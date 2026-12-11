@@ -5,7 +5,7 @@
 //! 그 버퍼에서 읽는다. ANSI 이스케이프는 버퍼에는 그대로 두되,
 //! 캡처 결과에서는 최소한으로(이스케이프 시퀀스 제거) 다룬다.
 
-use portable_pty::{native_pty_system, Child, CommandBuilder, PtySize};
+use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -16,6 +16,18 @@ pub trait PtySession: Send {
     fn write(&mut self, text: &str) -> std::io::Result<()>;
     /// 키를 보낸다. 예: "ctrl-c", "enter"
     fn send_key(&mut self, key: &str) -> std::io::Result<()>;
+    /// 터미널 질의 응답(CPR, DA, DSR 등)을 보낸다. 셸이 전경에 있으면
+    /// 보내지 않고 `Ok(false)`를 반환한다. 보냈으면 `Ok(true)`다.
+    ///
+    /// 질의를 보낸 프로그램이 응답을 읽어야 한다. 셸이 전경이면
+    /// 셸 라인 편집기가 응답을 키 입력으로 읽는다. 그러면
+    /// `;1R`, `1;2c` 같은 쓰레기가 명령줄에 남는다. 이 경우는
+    /// 프롬프트가 질의를 출력했거나, 질의한 프로그램이 응답이
+    /// 오기 전에 끝난 경우다 (프런트 폴링 지연이 있다).
+    fn write_reply(&mut self, text: &str) -> std::io::Result<bool>;
+    /// 셸 자신이 PTY의 전경 프로세스 그룹인지 반환한다. 알 수
+    /// 없으면 `None`이다 (Unix가 아니거나 조회 실패).
+    fn shell_in_foreground(&self) -> Option<bool>;
     /// 현재 화면 텍스트를 반환한다.
     fn capture_screen(&self) -> String;
     /// 전체 스크롤백을 반환한다.
@@ -185,6 +197,10 @@ fn default_shell() -> String {
 /// `portable-pty`로 실제 셸을 띄우는 세션.
 pub struct PortablePtySession {
     writer: Box<dyn Write + Send>,
+    /// 전경 프로세스 그룹 조회(`tcgetpgrp`)에 쓴다.
+    master: Box<dyn MasterPty + Send>,
+    /// 셸 pid. 셸은 세션 리더라서 pid가 곧 프로세스 그룹 id다.
+    shell_pid: Option<u32>,
     child: Arc<Mutex<Box<dyn Child + Send + Sync>>>,
     /// 누적 출력 (원본, ANSI 포함). 백그라운드 리더 스레드가 채운다.
     buffer: Arc<Mutex<String>>,
@@ -241,6 +257,7 @@ impl PortablePtySession {
             .slave
             .spawn_command(cmd)
             .map_err(|e| std::io::Error::other(e.to_string()))?;
+        let shell_pid = child.process_id();
 
         let mut reader = pair
             .master
@@ -319,6 +336,8 @@ impl PortablePtySession {
 
         Ok(Self {
             writer,
+            master: pair.master,
+            shell_pid,
             child: Arc::new(Mutex::new(child)),
             buffer,
             rows,
@@ -338,6 +357,27 @@ impl PtySession for PortablePtySession {
         let bytes = key_to_bytes(key);
         self.writer.write_all(&bytes)?;
         self.writer.flush()
+    }
+
+    fn write_reply(&mut self, text: &str) -> std::io::Result<bool> {
+        if self.shell_in_foreground() == Some(true) {
+            return Ok(false);
+        }
+        self.write(text)?;
+        Ok(true)
+    }
+
+    fn shell_in_foreground(&self) -> Option<bool> {
+        #[cfg(unix)]
+        {
+            let leader = self.master.process_group_leader()?;
+            let shell = self.shell_pid?;
+            Some(leader as i64 == shell as i64)
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
     }
 
     fn capture_screen(&self) -> String {
@@ -406,7 +446,9 @@ mod tests {
     static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     fn env_lock() -> std::sync::MutexGuard<'static, ()> {
-        ENV_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     fn wait_for(session: &PortablePtySession, needle: &str, timeout: Duration) -> bool {
@@ -481,6 +523,35 @@ mod tests {
         );
     }
 
+    /// 빈 임시 디렉터리를 만든다. 셸의 HOME과 ZDOTDIR로 쓴다.
+    fn temp_home(tag: &str) -> std::path::PathBuf {
+        let home = std::env::temp_dir().join(format!("zmux-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).expect("create temp home");
+        home
+    }
+
+    /// 사용자 설정 파일을 읽지 않는 셸을 띄운다. HOME과 ZDOTDIR을
+    /// 빈 임시 디렉터리로 바꾼다. zsh는 ZDOTDIR이 있으면 HOME 대신
+    /// 그 디렉터리의 `.zprofile`/`.zshrc`를 읽는다. 사용자 환경에
+    /// ZDOTDIR이 있으면 HOME만 바꿔서는 격리되지 않는다.
+    fn spawn_isolated(home: &std::path::Path) -> PortablePtySession {
+        let home = home.to_str().expect("utf-8 temp path");
+        PortablePtySession::spawn(None, 80, 24, &[("HOME", home), ("ZDOTDIR", home)])
+            .expect("spawn isolated shell")
+    }
+
+    fn wait_until(timeout: Duration, mut cond: impl FnMut() -> bool) -> bool {
+        let start = Instant::now();
+        while start.elapsed() < timeout {
+            if cond() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        cond()
+    }
+
     #[test]
     fn spawn_uses_login_shell() {
         let _env = env_lock();
@@ -488,8 +559,9 @@ mod tests {
         // $0으로는 판별이 안 된다: portable-pty가 argv[0]을
         // 프로그램 경로(/bin/bash)로 채우기 때문에 로그인
         // 셸이어도 $0은 "-bash"가 아니라 "/bin/bash"다.
-        let home = std::env::temp_dir().join(format!("zmux-login-test-{}", std::process::id()));
-        std::fs::create_dir_all(&home).expect("create temp home");
+        // HOME과 ZDOTDIR은 자식 환경에만 넣는다. 프로세스 환경을
+        // 바꾸지 않고, 사용자 ZDOTDIR에도 기대지 않는다.
+        let home = temp_home("login-test");
         let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".to_string());
         let profile = if shell.ends_with("zsh") {
             ".zprofile"
@@ -500,23 +572,100 @@ mod tests {
         };
         std::fs::write(home.join(profile), "export ZMUX_LOGIN_MARKER=login-ok\n")
             .expect("write profile");
-        let old_home = std::env::var("HOME").ok();
-        std::env::set_var("HOME", &home);
-        let mut session = PortablePtySession::spawn_default().expect("spawn shell");
+        let mut session = spawn_isolated(&home);
         session
             .write("echo \"marker=$ZMUX_LOGIN_MARKER\"\n")
             .expect("write");
         let ok = wait_for(&session, "marker=login-ok", Duration::from_secs(10));
-        match old_home {
-            Some(h) => std::env::set_var("HOME", h),
-            None => std::env::remove_var("HOME"),
-        }
         let _ = std::fs::remove_dir_all(&home);
         assert!(
             ok,
             "login shell did not source profile: {:?}",
             session.capture_scrollback()
         );
+    }
+
+    /// 셸 프롬프트에 온 질의 응답은 셸 입력으로 들어가면 안 된다.
+    /// 예전에는 xterm의 CPR 응답 `ESC[24;1R`이 zsh 명령줄에
+    /// `;1R` 쓰레기로 남아 다음 명령에 붙었다.
+    #[test]
+    fn reply_is_dropped_while_shell_is_foreground() {
+        let _env = env_lock();
+        let home = temp_home("reply-shell");
+        let mut session = spawn_isolated(&home);
+        session.write("echo ready-$((40+2))\n").expect("write");
+        assert!(wait_for(&session, "ready-42", Duration::from_secs(10)));
+        assert!(
+            wait_until(Duration::from_secs(5), || session.shell_in_foreground()
+                == Some(true)),
+            "shell is not the foreground process group"
+        );
+
+        let delivered = session.write_reply("\x1b[24;1R").expect("write reply");
+        assert!(!delivered, "reply reached the shell line editor");
+        let delivered = session.write_reply("\x1b[?1;2c").expect("write reply");
+        assert!(!delivered, "reply reached the shell line editor");
+
+        // 응답이 셸에 들어갔다면 다음 명령 앞에 `1R`, `1;2c`가 붙는다.
+        session.write("echo after-$((1+1))\n").expect("write");
+        assert!(
+            wait_for(&session, "after-2", Duration::from_secs(10)),
+            "command after the reply did not run: {:?}",
+            session.capture_scrollback()
+        );
+        let out = session.capture_scrollback();
+        let _ = std::fs::remove_dir_all(&home);
+        assert!(
+            !out.contains("1R"),
+            "reply leaked into shell input: {out:?}"
+        );
+        assert!(
+            !out.contains("2c"),
+            "reply leaked into shell input: {out:?}"
+        );
+        assert!(
+            !out.contains("not found"),
+            "reply ran as a command: {out:?}"
+        );
+    }
+
+    /// 전경 프로그램(TUI)이 질의했으면 응답이 그 프로그램에 가야 한다.
+    /// 응답을 그대로 읽어 파일에 쓰는 프로그램으로 확인한다.
+    #[test]
+    fn reply_reaches_foreground_program() {
+        let _env = env_lock();
+        let home = temp_home("reply-tui");
+        let out_file = home.join("reply.bin");
+        let mut session = spawn_isolated(&home);
+        // raw 모드로 7바이트(`ESC[24;1R` 길이)를 읽는다. 셸 TUI가
+        // 질의 응답을 읽는 방식과 같다.
+        session
+            .write(&format!(
+                "sh -c 'stty -icanon -echo min 1; dd bs=1 count=7 of={} 2>/dev/null; stty sane; echo got-$((1+1))'\n",
+                out_file.display()
+            ))
+            .expect("write");
+        assert!(
+            wait_until(Duration::from_secs(10), || session.shell_in_foreground()
+                == Some(false)),
+            "reader program did not become the foreground process group"
+        );
+        // stty가 끝나기 전에 보내면 cooked 모드에서 에코된다.
+        // 전경이 된 뒤 조금 기다린다.
+        std::thread::sleep(Duration::from_millis(300));
+        let delivered = session.write_reply("\x1b[24;1R").expect("write reply");
+        assert!(
+            delivered,
+            "reply was dropped although a program is in foreground"
+        );
+        assert!(
+            wait_for(&session, "got-2", Duration::from_secs(10)),
+            "reader did not finish: {:?}",
+            session.capture_scrollback()
+        );
+        let got = std::fs::read(&out_file).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&home);
+        assert_eq!(got, b"\x1b[24;1R");
     }
 
     #[test]

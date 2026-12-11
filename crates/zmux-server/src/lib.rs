@@ -448,6 +448,19 @@ impl ServerState {
                     None => err(format!("no pty session for surface: {surface}")),
                 }
             }
+            Request::SendReply { surface, text } => {
+                self.refresh_dead_surfaces();
+                if self.state.find_surface(&surface).is_none() {
+                    return err(format!("surface not found: {surface}"));
+                }
+                match self.sessions.get_mut(&surface) {
+                    Some(session) => match session.write_reply(&text) {
+                        Ok(delivered) => ok(json!({ "surface": surface, "delivered": delivered })),
+                        Err(e) => err(format!("failed to write reply to surface {surface}: {e}")),
+                    },
+                    None => err(format!("no pty session for surface: {surface}")),
+                }
+            }
             Request::SendKeySurface { surface, key } => {
                 self.refresh_dead_surfaces();
                 if self.state.find_surface(&surface).is_none() {
@@ -1223,5 +1236,30 @@ mod tests {
         // pane:2는 살아 있다.
         assert!(server.state.find_pane("pane:2").is_some());
         assert!(server.sessions.contains_key("surface:2"));
+    }
+
+    #[test]
+    fn send_reply_is_dropped_at_shell_prompt() {
+        let mut server = ServerState::new();
+        // 셸이 전경을 잡을 때까지 기다린다.
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(10)
+            && server.sessions["surface:1"].shell_in_foreground() != Some(true)
+        {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let res = server.handle_request(Request::SendReply {
+            surface: "surface:1".to_string(),
+            text: "\x1b[24;1R".to_string(),
+        });
+        assert!(res.ok, "send_reply failed: {:?}", res.error);
+        assert_eq!(res.data.unwrap()["delivered"], json!(false));
+
+        let res = server.handle_request(Request::SendReply {
+            surface: "surface:99".to_string(),
+            text: "\x1b[24;1R".to_string(),
+        });
+        assert!(!res.ok);
+        assert_eq!(res.error.as_deref(), Some("surface not found: surface:99"));
     }
 }

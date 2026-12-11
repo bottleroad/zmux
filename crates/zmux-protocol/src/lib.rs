@@ -22,6 +22,14 @@ pub enum Request {
         surface: String,
         key: String,
     },
+    /// 터미널 질의 응답(CPR, DA, DSR 등)을 surface에 보낸다.
+    /// 데스크톱 xterm.js가 출력 속 질의에 답할 때 쓴다. 셸이 PTY의
+    /// 전경 프로세스면 보내지 않는다 (셸 명령줄에 쓰레기가 남는다).
+    /// 응답 `data.delivered`가 실제로 보냈는지 알려 준다.
+    SendReply {
+        surface: String,
+        text: String,
+    },
     CapturePane {
         surface: String,
         scrollback: bool,

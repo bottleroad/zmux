@@ -15,7 +15,7 @@
 
 use serde_json::json;
 use std::sync::Mutex;
-use tauri::{Manager, State};
+use tauri::State;
 use zmux_protocol::{Request, Response, SplitDirection};
 use zmux_server::ServerState;
 
@@ -24,7 +24,7 @@ struct AppState(Mutex<ServerState>);
 /// Lock the state without panicking on a poisoned mutex: if a previous
 /// command panicked while holding the lock, take the inner state back
 /// instead of crashing the app.
-fn lock(state: &State<AppState>) -> std::sync::MutexGuard<'_, ServerState> {
+fn lock<'a>(state: &'a State<'_, AppState>) -> std::sync::MutexGuard<'a, ServerState> {
     state.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
@@ -108,6 +108,13 @@ fn send_surface(state: State<AppState>, surface: String, text: String) -> Respon
     call(&state, Request::SendSurface { surface, text })
 }
 
+/// xterm.js의 터미널 질의 응답을 보낸다. 셸이 전경이면 서버가
+/// 버린다 (`data.delivered == false`).
+#[tauri::command]
+fn send_reply(state: State<AppState>, surface: String, text: String) -> Response {
+    call(&state, Request::SendReply { surface, text })
+}
+
 #[tauri::command]
 fn send_key_surface(state: State<AppState>, surface: String, key: String) -> Response {
     call(&state, Request::SendKeySurface { surface, key })
@@ -171,6 +178,7 @@ fn main() {
             close_surface,
             close_pane,
             send_surface,
+            send_reply,
             send_key_surface,
             capture_pane,
             capture_raw,

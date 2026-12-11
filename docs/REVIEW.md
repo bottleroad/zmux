@@ -561,3 +561,128 @@ xterm.js는 자기 textarea가 포커스돼야 키 입력을 받는다.
 - 터미널 크기는 80x24 고정이다. 창 크기에 맞춰 바뀌지 않는다.
 - 한글 IME 검증은 System Events 합성 키 입력(실제 한글 입력기
   경유)으로 했다. 실제 키보드 타이핑으로 한 번 더 확인할 것.
+
+## 후속 수정 9차 — Thomas 검토 반영: 한글 IME 보류 + 질의 응답 게이트 (2026-12-12)
+
+Thomas 판정: 수정 필요. 두 가지를 고쳤다.
+
+### 1. 한글 IME: 조합 중에는 보내지 않는다
+
+#### 원인
+- 8차 방식은 조합 중 자모를 먼저 PTY로 보내고 Backspace로 고쳤다
+  (ㅎ, ⌫하, ⌫한). 키 하나를 바로 명령으로 쓰는 raw TUI(vim 일반 모드,
+  claude 단축키)는 자모 `ㅎ`를 먼저 명령으로 처리할 수 있다.
+- 같은 글자 비교(`ev.data === keyData`)로 중복을 걸렀고, 그때 이벤트
+  전파를 막지 않았다. xterm의 `insertText` 처리가 같은 글자를 한 번 더
+  보낼 수 있었다.
+- beforeinput 값이나 textarea 갱신에 기대서, 그것이 없으면 입력을
+  놓칠 수 있었다.
+
+#### 맥 WKWebView에서 기록한 이벤트 순서 (`pnpm tauri dev`, 2벌식)
+- composition 이벤트가 없다. `ㅎ`는 `insertText`, `하`·`한`은
+  `insertReplacementText`다. beforeinput 때 textarea 선택 영역이 바뀔
+  글자를 가리킨다.
+- 음절이 끝나면 IME가 같은 글자로 한 번 더 바꾼다(`한`→`한`). 그 뒤에
+  다음 음절의 `insertText`나 IME 밖의 keydown(Enter 13, 공백 32,
+  `.` 190, Backspace 8)이 온다. 이 keydown은 input과 다른 태스크다.
+- IME가 처리한 키의 keydown(229)은 input보다 늦게 온다.
+- 자모 하나만 남았을 때 Backspace를 누르면 IME가 그 자모를 확정하고
+  keydown(8)을 앱에 넘긴다.
+- `핫`+`ㅔ`는 `핫`→`하` 바꿈 뒤 `세` insertText로 온다.
+
+#### 수정 (`apps/desktop/src/hangulIme.ts` 새 파일, `App.tsx`)
+- `HangulComposer` 상태 기계: 조합 중인 한글은 보류한다. 다음 음절의
+  `insertText`, IME 밖의 keydown(수식키 제외), 붙여넣기, blur가 오면
+  확정으로 보고 한 번 보낸다. 보류 중인 글자는 커서 위치에 미리보기로
+  그린다(xterm `composition-view` 스타일, 커서 이동을 따라간다).
+- 보내지 않은 자모에서 온 Backspace(keydown 8)는 보류 글자만 지운다.
+  PTY에는 아무것도 가지 않는다.
+- xterm은 IME 텍스트 input을 받지 않는다(캡처 단계에서 전파를 막는다).
+  xterm이 keypress에서 글자를 보내면 그 keypress의 기본 동작을 막는다.
+  그러면 브라우저가 input 이벤트를 만들지 않는다. 그래서 같은 글자
+  비교 없이 중복이 생기지 않는다. 229 keydown의 xterm 경로는 계속 막는다.
+- 바뀐 글자 길이는 beforeinput 선택 영역으로 알고, 없으면 조합 중 음절
+  하나로 본다. 이미 보낸 글자를 IME가 바꾸면 그만큼만 Backspace를 보낸다.
+- composition 이벤트를 쓰는 IME(일본어 등)는 xterm이 처리한다.
+- 입력과 응답은 한 줄 큐로 차례대로 보낸다. invoke를 겹쳐 부르면 도착
+  순서가 보장되지 않는다.
+
+### 2. 터미널 질의 응답: 셸이 전경이면 버린다
+
+#### 원인
+- 8차에서 일반 버퍼의 CPR/DA 응답 필터를 지웠다. 셸 프롬프트가 질의
+  (`ESC[6n`, `ESC[c`)를 출력하면 xterm 응답이 셸 라인 편집기에 키 입력으로
+  들어간다. 질의한 프로그램이 응답이 오기 전에 끝나도 같다(100ms 폴링
+  지연). 6차 필터는 버퍼 종류로 판단해서 일반 버퍼를 쓰는 claude의
+  응답까지 버렸다.
+
+#### 수정
+- 판단 기준을 "누가 PTY 전경인가"로 바꿨다. `zmux-pty`가 master를 들고
+  `tcgetpgrp`(portable-pty `process_group_leader`)로 전경 프로세스 그룹을
+  본다. 셸 pid와 같으면 셸 라인 편집기가 읽는 중이므로 응답을 버린다.
+  다른 프로그램(claude, vim, 질의한 스크립트)이 전경이면 그대로 보낸다.
+- 새 요청 `SendReply { surface, text }` (응답 `data.delivered`), Tauri
+  명령 `send_reply`. 일반 입력(`send_surface`)은 그대로다.
+- 프런트는 xterm 파서 훅(CSI `c`, `>c`, `n`, `?n`, `$p`, `?$p`, `t`,
+  DCS `$q`, OSC 4/10/11/12)으로 질의를 해석하는 순간 표시를 하고, 그
+  표시가 있는 onData만 `send_reply`로 보낸다. 응답 문자열 모양으로
+  추측하지 않는다. 반복 입력 숫자 차단 같은 증상 가리기는 넣지 않았다.
+
+### 3. 로그인 셸 시험의 ZDOTDIR 의존 제거
+- `spawn_uses_login_shell`은 HOME만 바꿨다. 사용자 환경에 ZDOTDIR이
+  있으면 zsh는 `$ZDOTDIR/.zprofile`을 읽어서 시험이 실패했다(Thomas 환경).
+  이제 HOME과 ZDOTDIR을 자식 셸 환경에만 빈 임시 디렉터리로 넣는다.
+  프로세스 환경을 바꾸지 않는다. 질의 응답 시험도 같은 격리 셸을 쓴다.
+- 확인: `ZDOTDIR=<다른 .zprofile이 있는 디렉터리>`로 이전 시험은 실패,
+  새 시험은 통과.
+
+### 검증
+- 자동 시험:
+  - `reply_is_dropped_while_shell_is_foreground`: 프롬프트에서 CPR/DA
+    응답이 `delivered=false`이고 다음 명령에 `1R`/`2c` 쓰레기가 없다.
+    게이트를 끄면 다음 명령이 실행되지 않아 실패한다(확인함).
+  - `reply_reaches_foreground_program`: raw 모드로 7바이트를 읽는
+    전경 프로그램이 `ESC[24;1R`을 그대로 받는다.
+  - `send_reply_is_dropped_at_shell_prompt`(server): 요청 경로와 없는
+    surface 에러.
+  - `node --test apps/desktop/tests/hangulIme.test.ts`: 기록한 IME
+    이벤트 순서 재생 7건 (확정 전 무전송, 음절당 1회, 받침 이동,
+    조합 중 Backspace, 보낸 글자 수정, 비한글 즉시 전송).
+- `cargo test --workspace` 3회 연속 36개 통과, `cargo fmt --check`,
+  `cargo clippy --workspace -- -D warnings`, `pnpm build`, src-tauri
+  `cargo check` 통과.
+- 실제 WKWebView (`pnpm tauri dev`, System Events 키코드 입력이 2벌식
+  한글 입력기를 거친다). PTY로 간 바이트는 임시 로그로 확인했다.
+  - 셸: `echo␣` + `gks ⌫⌫⌫⌫` + `한글 입력 하세요.1⏎` → 보낸 덩어리
+    `한`,`글`,` `,`입`,`력`,` `,`하`,`세`,`요`,`.`,`1`,`\r`. Backspace는
+    마지막 한 번(공백 삭제)만 갔다. 자모는 하나도 가지 않았다. 영문
+    keypress의 input 이벤트는 0건이었다.
+  - raw TUI(raw 모드 바이트 기록기): 읽은 덩어리가 `한`,`글`,` `,`입`,
+    `력`,`\x7f`,`하`,`세`,`요`,`.`,`1`,`\r`다. 자모가 없다.
+  - 셸 프롬프트 `PROMPT=$'%{\e[6n\e[c%}q> '`: Enter마다 CPR/DA 응답이
+    `send_reply`로 가서 `delivered=false`. `echo ok-$((1+1))` 결과
+    `ok-2`, 쓰레기 없음.
+  - TUI 질의: 기록기가 시작 때 `ESC[c ESC[6n`을 쓰면 `ESC[?1;2c`,
+    `ESC[7;1R`을 받았다(`delivered=true`). 기록기가 끝난 뒤 프롬프트
+    질의는 다시 버려졌다.
+  - claude: 신뢰 대화상자 방향키·Enter 정상, DA 응답 `delivered=true`.
+    입력창에 `한글 입력 하세요` 정상, 조합 중 `요`가 미리보기로 커서
+    위치에 보였다.
+
+### 남은 위험
+- 셸 프로세스 자신이 질의하고 응답을 읽는 경우(셸 함수 안의
+  `read -sdR -p $'\e[6n'` 등)는 응답이 버려져서 `read`가 시간 초과까지
+  기다린다. 별도 프로그램(스크립트, TUI)은 자기 프로세스 그룹이라 괜찮다.
+- 응답이 PTY에 쓰이는 시점과 전경 판단 사이에 경합이 있다. 프로그램이
+  막 끝나는 순간의 응답은 셸로 갈 수 있다(창이 매우 짧다).
+- pane이 다시 만들어지면(분할 등) 전체 버퍼를 다시 그리면서 옛 질의에
+  다시 답한다. 그때 TUI가 전경이면 늦은 응답이 TUI로 간다. 이번 범위
+  밖이고 이전부터 있던 경로다.
+- 한글 확정은 다음 이벤트로 판단한다. 음절을 입력한 뒤 아무 키도 누르지
+  않으면 그 음절은 미리보기로만 있고 PTY에는 가지 않는다(다음 키, 붙여넣기,
+  포커스 이동 때 간다). 일반 한글 입력기와 같은 동작이다.
+- IME 검증은 System Events 키코드(실제 한글 입력기 경유)로 했다. 실제
+  키보드로 한 번 더 확인할 것. 첫 `keystroke` 문자열 입력이 Option 조합으로
+  바뀌는 것은 시험 도구 문제였다(앱 입력 경로와 무관).
+- 다른 composition 없는 IME가 한글이 아닌 글자를 나중에 바꾸면 그 글자는
+  이미 보낸 뒤라 Backspace로 고친다(8차와 같은 방식).

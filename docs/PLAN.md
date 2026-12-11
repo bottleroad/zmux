@@ -129,6 +129,12 @@
       한글 IME(`insertReplacementText`) 입력도 고쳤다. macOS에서 깨지던
       테스트 4개를 고쳤다. 자세한 내용은 `docs/REVIEW.md` 후속 수정 8차
       참고.
+- [x] **Thomas 검토 반영 9차 (2026-12-12)**: 한글 IME는 조합 중 글자를
+      보류하고 확정 음절만 한 번 보낸다(`hangulIme.ts`, raw TUI에 자모가
+      가지 않는다). 터미널 질의 응답은 `send_reply`로 보내고, 셸이 PTY
+      전경이면 서버가 버린다(`tcgetpgrp`). TUI가 전경이면 그대로 전달한다.
+      로그인 셸 시험이 사용자 ZDOTDIR에 기대지 않게 했다. 자세한 내용은
+      `docs/REVIEW.md` 후속 수정 9차 참고.
 - [x] **Rust 설치**: rustup stable, `cargo 1.100.1`, `rustc 1.100.1`.
       PATH에 `~/.cargo/bin` 추가가 필요하다 (`--no-modify-path`로 설치됨).
 
